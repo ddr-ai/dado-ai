@@ -8,8 +8,10 @@ let client = null;
 let user = null;
 const listeners = new Set();
 
-export const getConfig = () => { try { return JSON.parse(localStorage.getItem(CKEY) || 'null'); } catch { return null; } };
-export function setConfig(cfg) { if (cfg && cfg.url) localStorage.setItem(CKEY, JSON.stringify(cfg)); else localStorage.removeItem(CKEY); client = null; user = null; db.setRemote(null); }
+// Dado's own Supabase project (publishable key: safe in the browser, data is protected by Row Level Security).
+const DEFAULT_CFG = { url: 'https://dvijnjrtvusfjaepeprw.supabase.co', anonKey: 'sb_publishable_DHVTbAYNVE76vMXpu7dHvw_KMipLljw' };
+export const getConfig = () => { try { const raw = localStorage.getItem(CKEY); if (raw === 'off') return null; return raw ? JSON.parse(raw) : { ...DEFAULT_CFG }; } catch { return null; } };
+export function setConfig(cfg) { if (cfg && cfg.url) localStorage.setItem(CKEY, JSON.stringify(cfg)); else localStorage.setItem(CKEY, 'off'); client = null; user = null; db.setRemote(null); }
 export const getUser = () => user;
 export const getClient = () => client;
 export const onChange = (fn) => { listeners.add(fn); return () => listeners.delete(fn); };

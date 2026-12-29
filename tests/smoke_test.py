@@ -25,6 +25,7 @@ def main():
         with sync_playwright() as p:
             browser = p.chromium.launch()
             ctx = browser.new_context(viewport={"width": 1280, "height": 860}, accept_downloads=True)
+            ctx.add_init_script("try { if (!localStorage.getItem('dado.supabase')) localStorage.setItem('dado.supabase', 'off'); } catch {}")  # local-only for tests
             page = ctx.new_page()
             page.on("console", lambda m: errors.append(f"console.{m.type}: {m.text}") if m.type == "error" else None)
             page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))

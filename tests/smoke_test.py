@@ -53,6 +53,22 @@ def main():
             page.locator("details.card", has_text="Mock").locator("button:has-text('Fetch models')").click()
             page.wait_for_selector("text=mock-2", timeout=5000)
             ok("fetch models from provider /models", True)
+            ok("fetch models hides speech models", page.locator("details.card", has_text="Mock").locator("text=whisper-large-v3-turbo").count() == 0)
+            r = page.evaluate("""async (mock) => {
+                const P = await import('./js/providers.js'); const R = await import('./js/routing.js');
+                await P.saveProvider({ id: 'mock2', name: 'Mock2', kind: 'openai', baseUrl: mock, models: ['whisper-large-v3-turbo', 'busy-model'], enabled: true, secrets: { apiKey: 'test-key' } });
+                const res = await P.findWorkingModels(await P.getProvider('mock2'));
+                await R.rebuildRoutesFromWorking();
+                const routes = await R.getRoutes();
+                const saved = (await P.listProviders(true)).find(p => p.id === 'mock2');
+                const flat = Object.values(routes).flat().map(([p, m]) => m);
+                await P.deleteProvider('mock2');
+                const fresh = {}; for (const k of Object.keys(R.TASKS)) fresh[k] = [['mock', 'rate-limited'], ['mock', 'mock-1']];
+                await R.saveRoutes(fresh);
+                return { models: saved.models.sort(), failed: res.failed.map(f => f.id), badInRoutes: flat.filter(m => /whisper|busy/.test(m)).length };
+            }""", f"http://127.0.0.1:{MOCK_PORT}/v1")
+            ok("find working models keeps only answering chat models", r["models"] == ["mock-1", "mock-2"] and "busy-model" in r["failed"] and r["badInRoutes"] == 0, json.dumps(r))
+            page.reload(wait_until="networkidle")
 
             # Skill: create via UI, persists in IndexedDB across reload
             page.goto(base + "#/skills"); page.click("button:has-text('New skill')")

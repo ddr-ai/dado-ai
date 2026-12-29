@@ -1,6 +1,6 @@
 // Task-type → model routing with automatic fallback across providers.
 import * as db from './db.js';
-import { listProviders, chat, hasKey, supportsVision } from './providers.js';
+import { listProviders, chat, hasKey, supportsVision, isChatModel } from './providers.js';
 
 export const TASKS = {
   chat: 'General chat',
@@ -49,6 +49,42 @@ export function classify(text, attachments = []) {
   return 'chat';
 }
 
+// Session cooldowns so a model that just failed is skipped for a while instead of failing every message.
+const cooldown = new Map(); // key -> until (ms)
+const ck = (pid, m) => pid + '|' + m;
+function noteFailure(pid, model, e) {
+  const msg = String(e?.message || '');
+  let ms = 60e3;
+  if (e?.status === 503 || /overloaded|high demand|unavailable/i.test(msg)) ms = 3 * 60e3;
+  if (e?.status === 404 || /not support|does not exist|not found|decommissioned|deprecated|invalid model/i.test(msg)) ms = 24 * 3600e3;
+  if (e?.status === 401 || e?.status === 403) ms = 10 * 60e3;
+  cooldown.set(ck(pid, model), Date.now() + ms);
+}
+const cooling = (pid, m) => (cooldown.get(ck(pid, m)) || 0) > Date.now();
+const transient = (e) => e && (e.status === 503 || e.status === 502 || e.status === 500 || /overloaded|high demand|temporarily/i.test(e.message || ''));
+
+/** Rewrites every route to use only models that passed the health check, keeping each task's preferred providers first. */
+export async function rebuildRoutesFromWorking() {
+  const provs = (await listProviders(true)).filter((p) => p.enabled && hasKey(p) && p.models?.length);
+  const byId = Object.fromEntries(provs.map((p) => [p.id, p]));
+  const current = await getRoutes();
+  const out = {};
+  for (const task of Object.keys(TASKS)) {
+    const keep = (current[task] || []).filter(([pid, m]) => byId[pid] && byId[pid].models.includes(m));
+    const prefOrder = [...new Set([...(DEFAULT_ROUTES[task] || []).map(([pid]) => pid), ...provs.map((p) => p.id)])];
+    const list = [...keep];
+    for (const pid of prefOrder) {
+      const p = byId[pid]; if (!p) continue;
+      const pool = task === 'vision' ? p.models.filter((m) => supportsVision(p, m)) : p.models;
+      for (const m of pool.slice(0, 2)) if (!list.some(([a, b]) => a === pid && b === m)) list.push([pid, m]);
+      if (list.length >= 4) break;
+    }
+    out[task] = list.slice(0, 4);
+  }
+  await saveRoutes(out);
+  return out;
+}
+
 function retriable(e) {
   // Everything except a user abort moves on to the next candidate; 429/quota/5xx/network/bad model id all qualify.
   return e && e.name !== 'AbortError';
@@ -70,6 +106,9 @@ export async function routedChat(opts) {
     for (const p of providers) if (p.enabled && hasKey(p) && p.models[0]) candidates.push([p.id, p.models[0]]);
     const seen = new Set();
     candidates = candidates.filter(([pid, m]) => { const k = pid + '|' + m; if (seen.has(k)) return false; seen.add(k); return true; });
+    candidates = candidates.filter(([pid, m]) => isChatModel(m));
+    const fresh = candidates.filter(([pid, m]) => !cooling(pid, m));
+    if (fresh.length) candidates = [...fresh, ...candidates.filter((c) => !fresh.includes(c))];
     const wantsVision = opts.messages.some((m) => (m.attachments || []).some((a) => a.kind === 'image'));
     if (wantsVision) {
       const v = candidates.filter(([pid, m]) => byId[pid] && supportsVision(byId[pid], m));
@@ -83,11 +122,20 @@ export async function routedChat(opts) {
     if (!opts.explicit && (!p.enabled || !hasKey(p))) { errors.push(`${p.name}: ${p.enabled ? 'no key' : 'disabled'} (skipped)`); continue; }
     let streamed = false;
     opts.onAttempt?.({ provider: p, model });
+    const call = () => chat({ ...opts, provider: p, model, onDelta: (d, full) => { streamed = true; opts.onDelta?.(d, full); } });
     try {
-      const r = await chat({ ...opts, provider: p, model, onDelta: (d, full) => { streamed = true; opts.onDelta?.(d, full); } });
+      let r;
+      try { r = await call(); }
+      catch (e) {
+        // One quick retry on a temporary overload (e.g. Gemini 503 "high demand") before moving on.
+        if (!transient(e) || streamed || opts.signal?.aborted) throw e;
+        await new Promise((ok) => setTimeout(ok, 1500));
+        r = await call();
+      }
       return { ...r, provider: p.id, providerName: p.name, errors };
     } catch (e) {
       if (!retriable(e) || streamed) throw e;
+      noteFailure(p.id, model, e);
       errors.push(e.message);
       opts.onFallback?.({ provider: p, model, error: e });
     }

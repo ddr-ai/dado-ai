@@ -45,7 +45,16 @@ export function supportsVision(p, model) {
 }
 
 // ---------- model lists ----------
-export async function fetchModels(p) {
+// Model IDs that are not text chat models (speech, TTS, embeddings, safety classifiers, image/video/music generators, realtime-only).
+const NON_CHAT = /whisper|(^|[-/_])tts|text-to-speech|speech|transcri|audio|embed|guard|moderation|rerank|imagen|image-generation|-image($|-)|(^|[-/])veo|lyria|(^|[-/])aqa($|-)|orpheus|playai|dall-?e|sora|native-audio|(^|[-/])live($|-)|computer-use|robotics|(^|[-/])clip|ocr/i;
+export function isChatModel(id) { return !NON_CHAT.test(String(id || '')); }
+
+export async function fetchModels(p, { all = false } = {}) {
+  const list = await fetchModelsRaw(p);
+  return all ? list : list.filter((m) => isChatModel(m.id));
+}
+
+async function fetchModelsRaw(p) {
   const key = p.secrets?.apiKey;
   if (p.kind === 'gemini') {
     const res = await pfetch(`${p.baseUrl}/models?pageSize=1000`, { headers: { 'x-goog-api-key': key } }, p.useProxy);
@@ -250,6 +259,52 @@ async function geminiChat(p, model, { messages, system, tools, signal, onDelta, 
     }
   }
   return { text, toolCalls, model };
+}
+
+// ---------- health probing ----------
+/** Sends a tiny chat request to one model. Resolves { ok, ms, error, status }. */
+export async function probeModel(p, model, timeoutMs = 25000) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  const t0 = performance.now();
+  try {
+    const r = await chat({ provider: p, model, signal: ctl.signal, system: 'You are a helpful assistant.', messages: [{ role: 'user', content: 'Reply with the single word: pong' }] });
+    if (!r.text || !r.text.trim()) return { ok: false, ms: Math.round(performance.now() - t0), error: 'empty reply' };
+    return { ok: true, ms: Math.round(performance.now() - t0) };
+  } catch (e) {
+    return { ok: false, ms: Math.round(performance.now() - t0), status: e.status, error: e.name === 'AbortError' ? `timed out after ${timeoutMs / 1000}s` : e.message };
+  } finally { clearTimeout(timer); }
+}
+
+/**
+ * Fetches a provider's chat models, probes each one, and keeps only the ones that answer right now.
+ * Saves them as the provider's model list (fastest first) and records health per model.
+ */
+export async function findWorkingModels(p, { onProgress, maxProbe = 40, concurrency = 3 } = {}) {
+  if (!hasKey(p)) throw new Error(`${p.name}: no API key set`);
+  let cands = await fetchModels(p);
+  if (p.freeOnly) cands = cands.filter((m) => m.free || /:free$/.test(m.id));
+  // Prefer bigger context first so the cap keeps the useful ones (mainly for OpenRouter's long free list).
+  cands.sort((a, b) => (b.ctx || 0) - (a.ctx || 0));
+  cands = cands.slice(0, maxProbe);
+  const health = {}; const results = [];
+  let i = 0, done = 0;
+  const worker = async () => {
+    while (i < cands.length) {
+      const m = cands[i++];
+      let r = await probeModel(p, m.id);
+      if (!r.ok && (r.status === 429)) { await new Promise((ok) => setTimeout(ok, 4000)); r = await probeModel(p, m.id); }
+      health[m.id] = { ...r, at: Date.now() };
+      if (r.ok) results.push({ ...m, ms: r.ms });
+      done++; onProgress?.({ done, total: cands.length, model: m.id, result: r });
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, cands.length) }, worker));
+  results.sort((a, b) => a.ms - b.ms);
+  const updated = { ...p, models: results.map((m) => m.id), modelHealth: health, healthAt: Date.now(),
+    modelMeta: { ...(p.modelMeta || {}), ...Object.fromEntries(results.map((m) => [m.id, { vision: m.vision, ctx: m.ctx, tools: m.tools }])) } };
+  if (results.length) await saveProvider(updated);
+  return { provider: updated, working: results, failed: Object.entries(health).filter(([, h]) => !h.ok).map(([id, h]) => ({ id, error: h.error })) };
 }
 
 /** Lightweight connectivity test used by Settings. */

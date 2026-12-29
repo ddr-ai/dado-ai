@@ -38,7 +38,7 @@ class H(BaseHTTPRequestHandler):
         self.end_headers(); self.wfile.write(b)
     def do_GET(self):
         if self.path.startswith("/v1/models"):
-            return self.json({"data": [{"id": "mock-1"}, {"id": "mock-2"}]})
+            return self.json({"data": [{"id": "mock-1"}, {"id": "mock-2"}, {"id": "whisper-large-v3-turbo"}, {"id": "busy-model"}]})
         self.json({"error": "not found"}, 404)
     def stream(self, chunks):
         self.send_response(200); self.cors()
@@ -59,6 +59,10 @@ class H(BaseHTTPRequestHandler):
             if self.headers.get("Authorization") != "Bearer test-key":
                 return self.json({"error": {"message": "bad key"}}, 401)
             model = body.get("model")
+            if model == "busy-model":
+                return self.json({"error": {"message": "This model is currently experiencing high demand. (mock 503)"}}, 503)
+            if model.startswith("whisper"):
+                return self.json({"error": {"message": "The model `%s` does not support chat completions" % model}}, 400)
             if model == "rate-limited":
                 return self.json({"error": {"message": "Rate limit exceeded (mock 429)"}}, 429)
             msgs = body.get("messages", [])

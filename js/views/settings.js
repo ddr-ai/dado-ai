@@ -1,7 +1,7 @@
 // Settings: providers & keys, routing table, passphrase vault, Supabase sync, CORS proxy.
 import { h, toast, getSettings, setSettings, copyText, confirmDialog, uid } from '../util.js';
-import { listProviders, saveProvider, deleteProvider, fetchModels, testProvider, invalidate, hasKey } from '../providers.js';
-import { TASKS, getRoutes, saveRoutes, resetRoutes } from '../routing.js';
+import { listProviders, saveProvider, deleteProvider, fetchModels, testProvider, invalidate, hasKey, findWorkingModels } from '../providers.js';
+import { TASKS, getRoutes, saveRoutes, resetRoutes, rebuildRoutesFromWorking } from '../routing.js';
 import * as vault from '../vault.js';
 import * as db from '../db.js';
 import * as supa from '../supabase.js';
@@ -33,6 +33,28 @@ async function providers(body, redraw) {
   if (v.setup && !v.unlocked) body.append(h('div.notice', 'Secrets are locked, so keys are hidden. ', h('button.btn.sm', { onclick: async () => { if (await unlockPrompt()) redraw(); } }, 'Unlock')));
   else if (!v.setup) body.append(h('div.notice', 'Keys are stored in plain text on this device until you set a passphrase (Security tab). They are only synced to Supabase encrypted.'));
   body.append(h('p.small.muted', 'All calls go directly from your browser to each provider. Model IDs are editable; a wrong ID just shows the provider\'s error and the router falls back.'));
+  // One tap: probe every keyed provider, keep only models that answer, and rebuild routing from them.
+  const autoOut = h('div.small');
+  const autoBtn = h('button.btn.primary', { onclick: async () => {
+    const keyed = (await listProviders(true)).filter((p) => p.enabled && hasKey(p));
+    if (!keyed.length) { autoOut.textContent = 'Add at least one API key first.'; return; }
+    autoBtn.disabled = true; autoOut.innerHTML = '';
+    const lines = {};
+    const show = () => { autoOut.innerHTML = ''; for (const t of Object.values(lines)) autoOut.append(h('div', t)); };
+    await Promise.all(keyed.map(async (p) => {
+      lines[p.id] = `${p.name}: checking…`; show();
+      try {
+        const r = await findWorkingModels(p, { onProgress: ({ done, total }) => { lines[p.id] = `${p.name}: tested ${done}/${total}…`; show(); } });
+        lines[p.id] = r.working.length ? `✅ ${p.name}: ${r.working.length} working (${r.working.slice(0, 4).map((m) => m.id).join(', ')}${r.working.length > 4 ? '…' : ''}), ${r.failed.length} dropped` : `❌ ${p.name}: no model answered (${r.failed[0]?.error || 'no chat models'}). Kept the old list.`;
+      } catch (e) { lines[p.id] = `❌ ${p.name}: ${e.message}`; }
+      show();
+    }));
+    await rebuildRoutesFromWorking();
+    autoBtn.disabled = false;
+    autoOut.append(h('div', h('strong', 'Routing updated to working models only.')));
+    toast('Working models selected', 'ok');
+  } }, '⚡ Find & select working models');
+  body.append(h('div.card', h('h3', 'Auto-select models'), h('p.small.muted', 'Tests every chat model on each provider you have a key for (speech, embedding and image models are skipped), keeps only the ones that reply right now, and rebuilds Routing from them. Takes about a minute.'), autoBtn, autoOut));
   for (const p of list) body.append(providerCard(p, redraw));
   body.append(h('button.btn', { onclick: async () => {
     await saveProvider({ id: 'custom-' + uid().slice(0, 8), name: 'Custom provider', kind: 'openai', baseUrl: 'https://', models: ['model-id'], visionModels: '', enabled: true, secrets: {} });
@@ -66,6 +88,18 @@ function providerCard(p, redraw) {
       out.append(h('div.muted', `${ms.length} models${r.freeOnly ? ' (free only)' : ''}. Tick to add, then Save.`), listEl);
     } catch (e) { out.textContent = e.message; out.style.color = 'var(--err)'; }
   } }, 'Fetch models');
+  const workBtn = h('button.btn.sm', { onclick: async () => {
+    const r = await save(true); if (!r) return;
+    out.style.color = ''; out.textContent = 'Testing models…'; workBtn.disabled = true;
+    try {
+      const res = await findWorkingModels(r, { onProgress: ({ done, total }) => { out.textContent = `Testing models… ${done}/${total}`; } });
+      if (res.working.length) { models.value = res.provider.models.join('\n'); Object.assign(p, res.provider); await rebuildRoutesFromWorking(); }
+      out.innerHTML = '';
+      out.append(h('div', res.working.length ? `✅ ${res.working.length} working, saved and routing updated: ${res.working.map((m) => `${m.id} (${(m.ms / 1000).toFixed(1)}s)`).join(', ')}` : '❌ No model answered. Kept the old list.'));
+      if (res.failed.length) out.append(h('details', h('summary.muted', `${res.failed.length} dropped`), ...res.failed.map((f) => h('div.mono.small', `${f.id}: ${String(f.error).slice(0, 160)}`))));
+    } catch (e) { out.textContent = '❌ ' + e.message; out.style.color = 'var(--err)'; }
+    workBtn.disabled = false;
+  } }, 'Find working');
   const testBtn = h('button.btn.sm', { onclick: async () => {
     const r = await save(true); if (!r) return;
     out.style.color = ''; out.textContent = 'Testing…';
@@ -80,7 +114,7 @@ function providerCard(p, redraw) {
     h('label.f', h('span', 'Model IDs (one per line' + (p.id === 'openrouter' ? '; "auto:free" = best free model' : '') + ')'), models),
     h('label.f', h('span', 'Vision models (regex)'), vision),
     h('div.row', h('label.switch', enabled, h('span.small', 'Enabled')), h('label.switch', proxy, h('span.small', 'Use CORS proxy')), h('div.grow'),
-      fetchBtn, testBtn, !p.builtin ? h('button.btn.sm.danger.ghost', { onclick: async () => { if (await confirmDialog('Delete provider?', p.name, 'Delete')) { await deleteProvider(p.id); redraw(); } } }, 'Delete') : null,
+      fetchBtn, workBtn, testBtn, !p.builtin ? h('button.btn.sm.danger.ghost', { onclick: async () => { if (await confirmDialog('Delete provider?', p.name, 'Delete')) { await deleteProvider(p.id); redraw(); } } }, 'Delete') : null,
       h('button.btn.sm.primary', { onclick: () => save().then((r) => r && redraw()) }, 'Save')),
     out);
 }

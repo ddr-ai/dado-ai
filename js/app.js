@@ -73,7 +73,7 @@ function setupFab() {
   if (!pos || typeof pos.fx !== 'number') pos = { fx: 1, fy: 0.78 }; // stored as a fraction of the screen so it survives rotation
   const place = () => { const p = clamp(pos.fx * (innerWidth - SIZE), pos.fy * (innerHeight - SIZE)); fab.style.left = p.x + 'px'; fab.style.top = p.y + 'px'; if (nav.classList.contains('show')) placeMenu(); };
   const placeMenu = () => {
-    const r = fab.getBoundingClientRect(); const s = inset();
+    const r = { left: fab.offsetLeft, top: fab.offsetTop, width: SIZE, height: SIZE, right: fab.offsetLeft + SIZE, bottom: fab.offsetTop + SIZE }; const s = inset();
     const w = nav.offsetWidth, hgt = nav.offsetHeight;
     let x = r.left + r.width / 2 < innerWidth / 2 ? r.right + 10 : r.left - w - 10;
     if (x < s.l + M || x + w > innerWidth - s.r - M) x = Math.min(Math.max(r.left + r.width / 2 - w / 2, s.l + M), innerWidth - s.r - M - w);
@@ -82,13 +82,18 @@ function setupFab() {
     y = Math.min(Math.max(y, s.t + M), innerHeight - s.b - M - hgt);
     nav.style.left = x + 'px'; nav.style.top = y + 'px';
   };
+  // Small (half size) while idle; grows while touched, dragged or while the menu is open.
+  let shrinkTimer = null;
+  const grow = () => { clearTimeout(shrinkTimer); fab.classList.add('big'); };
+  const shrinkSoon = (ms = 900) => { clearTimeout(shrinkTimer); shrinkTimer = setTimeout(() => { if (!nav.classList.contains('show') && !drag) fab.classList.remove('big'); }, ms); };
   const open = (show) => {
     nav.classList.toggle('show', show); back.classList.toggle('show', show); fab.classList.toggle('open', show);
+    if (show) grow(); else shrinkSoon();
     fab.setAttribute('aria-expanded', String(show));
     if (show) { updateNavFoot(); placeMenu(); }
   };
   let drag = null;
-  fab.addEventListener('pointerdown', (e) => { fab.setPointerCapture(e.pointerId); const r = fab.getBoundingClientRect(); drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: e.clientX - r.left, oy: e.clientY - r.top, moved: false }; });
+  fab.addEventListener('pointerdown', (e) => { grow(); fab.setPointerCapture(e.pointerId); drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: e.clientX - fab.offsetLeft, oy: e.clientY - fab.offsetTop, moved: false }; });
   fab.addEventListener('pointermove', (e) => {
     if (!drag || e.pointerId !== drag.id) return;
     if (!drag.moved && Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) < 6) return;
@@ -101,13 +106,14 @@ function setupFab() {
     if (!drag || e.pointerId !== drag.id) return;
     const moved = drag.moved; drag = null; fab.classList.remove('dragging');
     if (moved) {
-      const r = fab.getBoundingClientRect();
-      pos = { fx: r.left / Math.max(1, innerWidth - SIZE), fy: r.top / Math.max(1, innerHeight - SIZE) };
+      pos = { fx: fab.offsetLeft / Math.max(1, innerWidth - SIZE), fy: fab.offsetTop / Math.max(1, innerHeight - SIZE) };
       localStorage.setItem(FAB_KEY, JSON.stringify(pos));
+      if (nav.classList.contains('show')) placeMenu(); else shrinkSoon();
     } else open(!nav.classList.contains('show'));
   };
   fab.addEventListener('pointerup', end);
-  fab.addEventListener('pointercancel', (e) => { if (drag) { drag = null; fab.classList.remove('dragging'); } });
+  fab.addEventListener('pointercancel', (e) => { if (drag) { drag = null; fab.classList.remove('dragging'); shrinkSoon(); } });
+  addEventListener('hashchange', () => { open(false); clearTimeout(shrinkTimer); fab.classList.remove('big'); }); // new screen: back to small
   fab.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(!nav.classList.contains('show')); } });
   back.addEventListener('click', () => open(false));
   nav.addEventListener('click', (e) => { if (e.target.closest('a')) open(false); });

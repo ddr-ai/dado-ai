@@ -1,5 +1,5 @@
 // Dado service worker: offline app shell; CDN modules cached; every API call network-only.
-const VERSION = 'dado-v8';
+const VERSION = 'dado-v9';
 const SHELL = [
   './', './index.html', './oauth-callback.html', './manifest.webmanifest', './css/app.css',
   './icons/icon-192.png', './icons/icon-512.png', './icons/maskable-512.png', './icons/apple-touch-icon.png', './icons/menu-logo.png',

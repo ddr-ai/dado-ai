@@ -112,6 +112,7 @@ function setupFab() {
     } else open(!nav.classList.contains('show'));
   };
   fab.addEventListener('pointerup', end);
+  fab.addEventListener('touchstart', grow, { passive: true }); // belt and braces for iOS
   fab.addEventListener('pointercancel', (e) => { if (drag) { drag = null; fab.classList.remove('dragging'); shrinkSoon(); } });
   addEventListener('hashchange', () => { open(false); clearTimeout(shrinkTimer); fab.classList.remove('big'); }); // new screen: back to small
   fab.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(!nav.classList.contains('show')); } });

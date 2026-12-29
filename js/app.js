@@ -57,7 +57,68 @@ export async function unlockPrompt() {
   });
 }
 
+// ---------- floating draggable menu button ----------
+const FAB_KEY = 'dado.fabPos';
+function setupFab() {
+  const fab = document.getElementById('fab');
+  const nav = document.getElementById('nav');
+  const back = document.getElementById('menuBack');
+  const SIZE = 58, M = 8;
+  const inset = () => { const cs = getComputedStyle(document.querySelector('.app')); return { t: parseFloat(cs.paddingTop) || 0, r: parseFloat(cs.paddingRight) || 0, b: parseFloat(cs.paddingBottom) || 0, l: parseFloat(cs.paddingLeft) || 0 }; };
+  const clamp = (x, y) => { const s = inset(); return {
+    x: Math.min(Math.max(x, s.l + M), innerWidth - s.r - M - SIZE),
+    y: Math.min(Math.max(y, s.t + M), innerHeight - s.b - M - SIZE) }; };
+  let pos;
+  try { pos = JSON.parse(localStorage.getItem(FAB_KEY)); } catch {}
+  if (!pos || typeof pos.fx !== 'number') pos = { fx: 1, fy: 0.78 }; // stored as a fraction of the screen so it survives rotation
+  const place = () => { const p = clamp(pos.fx * (innerWidth - SIZE), pos.fy * (innerHeight - SIZE)); fab.style.left = p.x + 'px'; fab.style.top = p.y + 'px'; if (nav.classList.contains('show')) placeMenu(); };
+  const placeMenu = () => {
+    const r = fab.getBoundingClientRect(); const s = inset();
+    const w = nav.offsetWidth, hgt = nav.offsetHeight;
+    let x = r.left + r.width / 2 < innerWidth / 2 ? r.right + 10 : r.left - w - 10;
+    if (x < s.l + M || x + w > innerWidth - s.r - M) x = Math.min(Math.max(r.left + r.width / 2 - w / 2, s.l + M), innerWidth - s.r - M - w);
+    let y = r.top + r.height / 2 - hgt / 2;
+    if (x === Math.min(Math.max(r.left + r.width / 2 - w / 2, s.l + M), innerWidth - s.r - M - w)) y = r.top > innerHeight / 2 ? r.top - hgt - 10 : r.bottom + 10;
+    y = Math.min(Math.max(y, s.t + M), innerHeight - s.b - M - hgt);
+    nav.style.left = x + 'px'; nav.style.top = y + 'px';
+  };
+  const open = (show) => {
+    nav.classList.toggle('show', show); back.classList.toggle('show', show); fab.classList.toggle('open', show);
+    fab.setAttribute('aria-expanded', String(show));
+    if (show) { updateNavFoot(); placeMenu(); }
+  };
+  let drag = null;
+  fab.addEventListener('pointerdown', (e) => { fab.setPointerCapture(e.pointerId); const r = fab.getBoundingClientRect(); drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: e.clientX - r.left, oy: e.clientY - r.top, moved: false }; });
+  fab.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    if (!drag.moved && Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) < 6) return;
+    if (!drag.moved) { drag.moved = true; fab.classList.add('dragging'); }
+    const p = clamp(e.clientX - drag.ox, e.clientY - drag.oy);
+    fab.style.left = p.x + 'px'; fab.style.top = p.y + 'px';
+    if (nav.classList.contains('show')) placeMenu();
+  });
+  const end = (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const moved = drag.moved; drag = null; fab.classList.remove('dragging');
+    if (moved) {
+      const r = fab.getBoundingClientRect();
+      pos = { fx: r.left / Math.max(1, innerWidth - SIZE), fy: r.top / Math.max(1, innerHeight - SIZE) };
+      localStorage.setItem(FAB_KEY, JSON.stringify(pos));
+    } else open(!nav.classList.contains('show'));
+  };
+  fab.addEventListener('pointerup', end);
+  fab.addEventListener('pointercancel', (e) => { if (drag) { drag = null; fab.classList.remove('dragging'); } });
+  fab.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(!nav.classList.contains('show')); } });
+  back.addEventListener('click', () => open(false));
+  nav.addEventListener('click', (e) => { if (e.target.closest('a')) open(false); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') open(false); });
+  addEventListener('resize', place);
+  addEventListener('orientationchange', () => setTimeout(place, 250));
+  place();
+}
+
 async function boot() {
+  setupFab();
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker.register('./sw.js').catch((e) => console.warn('SW registration failed', e));
   }

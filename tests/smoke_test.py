@@ -35,6 +35,7 @@ def main():
 
             # Navigation
             for view, marker in [("builder", "h1:has-text('Builder')"), ("connectors", "h1:has-text('Connectors')"), ("skills", "h1:has-text('Skills')"), ("settings", "h1:has-text('Settings')"), ("chat", ".composer")]:
+                page.click("#fab"); page.wait_for_selector("#nav.show", timeout=3000)
                 page.click(f"#nav a[data-view={view}]")
                 page.wait_for_selector(marker, timeout=5000)
                 ok(f"navigate to {view}", page.locator(f"#nav a[data-view={view}].active").count() == 1)
@@ -154,12 +155,27 @@ def main():
                 page.goto(base + "#/chat"); page.wait_for_timeout(400)
                 page.screenshot(path=os.path.join(shots, f"chat-{name}.png"))
             page.set_viewport_size({"width": 390, "height": 844})
-            box = page.locator("#nav").bounding_box()
-            ok("phone: bottom tab bar", box["y"] > 700, str(box))
+            page.wait_for_timeout(300)
+            ok("phone: no bottom tab bar (menu hidden until tapped)", not page.locator("#nav").is_visible())
+            fb = page.locator("#fab").bounding_box()
+            page.mouse.move(fb["x"] + 29, fb["y"] + 29); page.mouse.down()
+            page.mouse.move(120, 300, steps=8); page.mouse.move(60, 200, steps=8); page.mouse.up()
+            fb2 = page.locator("#fab").bounding_box()
+            ok("phone: menu button drags anywhere", abs(fb2["x"] - 31) < 6 and abs(fb2["y"] - 171) < 6 and not page.locator("#nav").is_visible(), str(fb2))
+            page.click("#fab"); page.wait_for_timeout(200)
+            nb = page.locator("#nav").bounding_box()
+            ok("phone: tap opens menu on screen", page.locator("#nav").is_visible() and nb["x"] >= 0 and nb["x"] + nb["width"] <= 390 and nb["y"] >= 0 and nb["y"] + nb["height"] <= 844, str(nb))
+            page.screenshot(path=os.path.join(shots, "menu-phone.png"))
+            page.reload(wait_until="networkidle"); page.wait_for_timeout(300)
+            fb3 = page.locator("#fab").bounding_box()
+            ok("phone: menu position remembered", abs(fb3["x"] - fb2["x"]) < 3 and abs(fb3["y"] - fb2["y"]) < 3, str(fb3))
             page.goto(base + "#/builder"); page.wait_for_timeout(300); page.screenshot(path=os.path.join(shots, "builder-phone.png"))
             page.set_viewport_size({"width": 1280, "height": 860})
-            box = page.locator("#nav").bounding_box()
-            ok("desktop: sidebar", box["x"] == 0 and box["height"] > 700, str(box))
+            page.wait_for_timeout(300)
+            page.click("#fab"); page.wait_for_timeout(200)
+            ok("desktop: same floating menu", page.locator("#nav").is_visible() and page.locator("#fab").is_visible())
+            page.screenshot(path=os.path.join(shots, "menu-desktop.png"))
+            page.click("#menuBack"); page.wait_for_timeout(150)
             for v in ["connectors", "skills", "settings"]:
                 page.goto(base + f"#/{v}"); page.wait_for_timeout(300); page.screenshot(path=os.path.join(shots, f"{v}-desktop.png"))
 
@@ -170,7 +186,7 @@ def main():
             page.reload(wait_until="networkidle")  # let the SW control the page
             ctx.set_offline(True)
             page.reload(wait_until="domcontentloaded"); page.wait_for_timeout(800)
-            ok("offline reload shows app shell", page.locator("#nav a[data-view=chat]").count() == 1 and page.locator(".view").count() == 1)
+            ok("offline reload shows app shell", page.locator("#fab").count() == 1 and page.locator(".view").count() == 1)
             ctx.set_offline(False)
             browser.close()
     finally:

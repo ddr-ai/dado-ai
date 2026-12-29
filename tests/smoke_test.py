@@ -169,6 +169,15 @@ def main():
             page.reload(wait_until="networkidle"); page.wait_for_timeout(300)
             fb3 = page.locator("#fab").bounding_box()
             ok("phone: menu position remembered", abs(fb3["x"] - fb2["x"]) < 3 and abs(fb3["y"] - fb2["y"]) < 3, str(fb3))
+            page.goto(base + "#/chat"); page.wait_for_timeout(300)
+            page.click("button[aria-label=Conversations]"); page.wait_for_timeout(300)
+            opened = page.locator(".chat.show-list").count() == 1
+            page.click("button[aria-label='Close conversations']"); page.wait_for_timeout(300)
+            closed_x = page.locator(".chat.show-list").count() == 0
+            page.click("button[aria-label=Conversations]"); page.wait_for_timeout(300)
+            page.mouse.click(370, 500); page.wait_for_timeout(300)
+            closed_back = page.locator(".chat.show-list").count() == 0
+            ok("phone: conversation list opens and closes (X and tap outside)", opened and closed_x and closed_back, f"{opened} {closed_x} {closed_back}")
             page.goto(base + "#/builder"); page.wait_for_timeout(300); page.screenshot(path=os.path.join(shots, "builder-phone.png"))
             page.set_viewport_size({"width": 1280, "height": 860})
             page.wait_for_timeout(300)

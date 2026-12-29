@@ -47,7 +47,10 @@ export async function render(root, param) {
 
   // ----- layout -----
   const items = h('div.items');
-  const convlist = h('aside.convlist', h('div.head', h('button.btn.primary.grow', { onclick: () => newChat() }, '＋ New chat')), items);
+  const hideList = () => chatEl.classList.remove('show-list');
+  const convlist = h('aside.convlist', h('div.head', h('button.btn.primary.grow', { onclick: () => newChat() }, '＋ New chat'),
+    h('button.btn.only-narrow', { onclick: hideList, 'aria-label': 'Close conversations', title: 'Close' }, '✕')), items);
+  const listBack = h('div.list-back', { onclick: hideList });
   const modelSel = h('select', { 'aria-label': 'Model', title: 'Model' });
   modelSel.append(h('option', { value: 'auto' }, 'Auto (router)'));
   for (const p of providers.filter((p) => p.enabled)) {
@@ -59,6 +62,9 @@ export async function render(root, param) {
   modelSel.addEventListener('change', () => setSettings({ chatModel: modelSel.value }));
   const titleEl = h('div.grow', { style: { fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', cursor: 'pointer' }, title: 'Rename', onclick: rename }, 'New chat');
   const chatEl = h('div.chat');
+  let touchX = null; // swipe left on the list to close it
+  chatEl.addEventListener('touchstart', (e) => { touchX = chatEl.classList.contains('show-list') ? e.touches[0].clientX : null; }, { passive: true });
+  chatEl.addEventListener('touchend', (e) => { if (touchX != null && touchX - e.changedTouches[0].clientX > 60) hideList(); touchX = null; }, { passive: true });
   const bar = h('div.chatbar', h('button.btn.sm.only-narrow', { onclick: () => chatEl.classList.toggle('show-list'), 'aria-label': 'Conversations' }, '☰'), titleEl, modelSel);
   const inner = h('div.msgs-inner');
   const msgsEl = h('div.msgs', inner);
@@ -69,7 +75,7 @@ export async function render(root, param) {
   const routeInfo = h('span.small.muted');
   const composer = h('div.composer', h('div.composer-inner', chips, ta,
     h('div.row', h('div.row', h('button.btn.sm.ghost', { onclick: () => fileIn.click(), title: 'Attach files or images' }, '📎 Attach'), routeInfo), sendBtn)), fileIn);
-  chatEl.append(convlist, h('section.chatmain', bar, msgsEl, composer));
+  chatEl.append(convlist, listBack, h('section.chatmain', bar, msgsEl, composer));
   root.append(chatEl);
 
   ta.addEventListener('input', () => { ta.style.height = 'auto'; ta.style.height = Math.min(240, ta.scrollHeight) + 'px'; });

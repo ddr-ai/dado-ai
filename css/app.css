@@ -139,7 +139,10 @@ table.t th { color: var(--muted); font-weight: 500; }
   .convlist { position: absolute; z-index: 20; height: 100%; left: 0; top: 0; transform: translateX(-102%); transition: .2s; }
   .chat.show-list .convlist { transform: none; box-shadow: 10px 0 40px rgba(0,0,0,.5); }
   .chat { position: relative; }
+  .list-back { position: absolute; inset: 0; z-index: 19; background: rgba(5,4,10,.5); display: none; }
+  .chat.show-list .list-back { display: block; }
 }
+@media (min-width: 861px) { .list-back { display: none; } }
 @media (min-width: 641px) and (max-width: 860px) { .convlist { height: 100%; left: 0; } }
 @media (min-width: 861px) { .only-narrow { display: none !important; } }
 

@@ -16,11 +16,13 @@ html, body { overscroll-behavior: none; }
 body { position: fixed; inset: 0; overflow: hidden; } /* stop the whole page rubber-banding; each view scrolls itself */
 
 /* ---------- floating, draggable menu ---------- */
-.fab { position: fixed; z-index: 60; width: 58px; height: 58px; border-radius: 50%; padding: 0; border: 1px solid rgba(80,170,255,.45);
-  background: #0b0f1a url(../icons/menu-logo.png) center / cover no-repeat; box-shadow: 0 6px 22px rgba(0,0,0,.55), 0 0 18px rgba(60,170,255,.35);
-  touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; cursor: grab; transition: box-shadow .15s, transform .15s; }
-.fab.dragging { cursor: grabbing; transform: scale(1.08); box-shadow: 0 10px 30px rgba(0,0,0,.6), 0 0 26px rgba(120,120,255,.55); transition: none; }
-.fab.open { box-shadow: 0 0 0 3px rgba(120,120,255,.5), 0 0 26px rgba(60,170,255,.5); }
+.fab { position: fixed; z-index: 60; width: 58px; height: 58px; padding: 0; border: 0; border-radius: 0; background: url(../icons/menu-logo.png) center / contain no-repeat;
+  filter: drop-shadow(0 4px 10px rgba(0,0,0,.6)) drop-shadow(0 0 8px rgba(60,170,255,.45));
+  touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; cursor: grab; transition: filter .15s, transform .15s; }
+.fab:focus { outline: none; }
+.fab:focus-visible { outline: 2px solid #5aa8ff; outline-offset: 4px; }
+.fab.dragging { cursor: grabbing; transform: scale(1.1); filter: drop-shadow(0 8px 16px rgba(0,0,0,.6)) drop-shadow(0 0 14px rgba(120,120,255,.7)); transition: none; }
+.fab.open { filter: drop-shadow(0 0 6px rgba(90,170,255,.9)) drop-shadow(0 0 16px rgba(140,90,255,.7)); }
 .menu-back { position: fixed; inset: 0; z-index: 58; display: none; }
 .menu-back.show { display: block; }
 .sidebar { position: fixed; z-index: 59; width: 240px; max-height: calc(100dvh - 24px); overflow: auto; background: rgba(22,21,29,.97); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);

@@ -1,5 +1,5 @@
 // Dado service worker: offline app shell; CDN modules cached; every API call network-only.
-const VERSION = 'dado-v6';
+const VERSION = 'dado-v7';
 const SHELL = [
   './', './index.html', './oauth-callback.html', './manifest.webmanifest', './css/app.css',
   './icons/icon-192.png', './icons/icon-512.png', './icons/maskable-512.png', './icons/apple-touch-icon.png', './icons/menu-logo.png',
@@ -22,25 +22,28 @@ self.addEventListener('activate', (e) => {
   );
 });
 
+self.addEventListener('message', (e) => { if (e.data === 'skipWaiting') self.skipWaiting(); });
+
 self.addEventListener('fetch', (e) => {
   const req = e.request;
   if (req.method !== 'GET') return; // POST/PUT etc. (all LLM/API traffic) -> network only
   const url = new URL(req.url);
   const sameOrigin = url.origin === self.location.origin;
   if (sameOrigin) {
-    // Stale-while-revalidate for the shell; navigations fall back to cached index.html.
+    // Network-first so every update shows up on the next load; the cache is only the offline fallback.
+    if (url.pathname.endsWith('/version.json')) { e.respondWith(fetch(req, { cache: 'no-store' }).catch(() => Response.error())); return; }
     e.respondWith((async () => {
       const cache = await caches.open(VERSION);
-      const cached = await cache.match(req, { ignoreSearch: req.mode === 'navigate' });
-      const network = fetch(req).then((res) => {
+      try {
+        const res = await fetch(req, { cache: 'no-cache' });
         if (res && res.ok && res.type === 'basic') cache.put(req, res.clone());
         return res;
-      }).catch(() => null);
-      if (cached) { e.waitUntil(network); return cached; }
-      const res = await network;
-      if (res) return res;
-      if (req.mode === 'navigate') return (await cache.match('./index.html')) || Response.error();
-      return Response.error();
+      } catch {
+        const cached = await cache.match(req, { ignoreSearch: req.mode === 'navigate' });
+        if (cached) return cached;
+        if (req.mode === 'navigate') return (await cache.match('./index.html')) || Response.error();
+        return Response.error();
+      }
     })());
     return;
   }

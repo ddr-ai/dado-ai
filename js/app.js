@@ -117,8 +117,45 @@ function setupFab() {
   place();
 }
 
+// ---------- live updates: reload as soon as a new version is deployed ----------
+async function readVersion() {
+  try { const r = await fetch('./version.json?t=' + Date.now(), { cache: 'no-store' }); return r.ok ? (await r.json()).version : null; } catch { return null; }
+}
+function busy() {
+  const a = document.activeElement;
+  const typing = a && (a.tagName === 'TEXTAREA' || (a.tagName === 'INPUT' && a.type !== 'checkbox')) && a.value;
+  return typing || document.querySelector('.typing, .modal-back') || document.body.dataset.busy === '1';
+}
+let updating = false;
+async function applyUpdate() {
+  if (updating) return; updating = true;
+  try { const reg = await navigator.serviceWorker?.getRegistration(); await reg?.update(); reg?.waiting?.postMessage('skipWaiting'); } catch {}
+  location.reload();
+}
+function setupLiveUpdates() {
+  let current = null, pending = false;
+  readVersion().then((v) => { current = v; });
+  const check = async () => {
+    if (document.visibilityState !== 'visible') return;
+    const v = await readVersion();
+    if (!v) return;
+    if (current == null) { current = v; return; }
+    if (v === current) return;
+    if (!busy()) return applyUpdate();
+    if (!pending) { pending = true; toast(h('span', 'Dado was updated. ', h('button.btn.sm.primary', { onclick: applyUpdate }, 'Reload now')), 'ok', 600000); }
+  };
+  document.addEventListener('visibilitychange', check);
+  addEventListener('focus', check);
+  addEventListener('online', check);
+  setInterval(check, 30000);
+  // A new service worker taking over also means new code: reload once, when idle.
+  const hadController = !!navigator.serviceWorker?.controller; // the very first install also fires controllerchange; ignore that one
+  navigator.serviceWorker?.addEventListener('controllerchange', () => { if (hadController && !busy()) applyUpdate(); });
+}
+
 async function boot() {
   setupFab();
+  setupLiveUpdates();
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker.register('./sw.js').catch((e) => console.warn('SW registration failed', e));
   }

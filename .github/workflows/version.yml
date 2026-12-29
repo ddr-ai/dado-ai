@@ -1,0 +1,22 @@
+# Stamps version.json with the commit that changed the app, so open copies of Dado notice and reload themselves.
+name: Stamp app version
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['version.json']
+permissions:
+  contents: write
+concurrency: { group: stamp-version, cancel-in-progress: true }
+jobs:
+  stamp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write version.json
+        run: |
+          printf '{"version":"%s","builtAt":"%s"}\n' "${GITHUB_SHA::7}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > version.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add version.json
+          git commit -m "Stamp version ${GITHUB_SHA::7} [skip ci]" || exit 0
+          git push

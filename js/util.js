@@ -38,7 +38,7 @@ function appendKids(el, kids) {
 export function toast(msg, kind = '', ms = 4200) {
   const root = document.getElementById('toasts');
   if (!root) return;
-  const t = h('div.toast' + (kind ? '.' + kind : ''), String(msg));
+  const t = h('div.toast' + (kind ? '.' + kind : ''), msg instanceof Node ? msg : String(msg));
   root.appendChild(t);
   setTimeout(() => t.remove(), ms);
 }

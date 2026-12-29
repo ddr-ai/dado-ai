@@ -1,0 +1,3 @@
+tests/screenshots/
+tests/results.json
+__pycache__/

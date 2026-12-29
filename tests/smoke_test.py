@@ -1,0 +1,172 @@
+"""Headless smoke test for Dado. Serves the app under a /dado-ai/ subpath (like GitHub Pages),
+plus tests/mock_server.py as a stand-in OpenAI-compatible provider and MCP server.
+Run from the project root:  python3 tests/smoke_test.py
+"""
+import os, sys, subprocess, time, zipfile, io, json, shutil, tempfile
+from playwright.sync_api import sync_playwright
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+APP_PORT, MOCK_PORT = 8771, 8765
+results, errors = [], []
+
+def ok(name, cond, detail=""):
+    results.append((name, bool(cond), detail))
+    print(("PASS " if cond else "FAIL ") + name + (f" – {detail}" if detail else ""), flush=True)
+
+def main():
+    site = tempfile.mkdtemp()
+    os.symlink(ROOT, os.path.join(site, "dado-ai"))
+    srv = subprocess.Popen([sys.executable, "-m", "http.server", str(APP_PORT), "--bind", "127.0.0.1"], cwd=site, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    mock = subprocess.Popen([sys.executable, os.path.join(ROOT, "tests", "mock_server.py"), str(MOCK_PORT)])
+    time.sleep(1.2)
+    base = f"http://127.0.0.1:{APP_PORT}/dado-ai/"
+    shots = os.path.join(ROOT, "tests", "screenshots"); os.makedirs(shots, exist_ok=True)
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            ctx = browser.new_context(viewport={"width": 1280, "height": 860}, accept_downloads=True)
+            page = ctx.new_page()
+            page.on("console", lambda m: errors.append(f"console.{m.type}: {m.text}") if m.type == "error" else None)
+            page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
+            page.goto(base, wait_until="networkidle")
+            ok("app loads with title Dado", "Dado" in page.title(), page.title())
+            ok("chat view renders", page.locator("text=what are we making").count() > 0)
+
+            # Navigation
+            for view, marker in [("builder", "h1:has-text('Builder')"), ("connectors", "h1:has-text('Connectors')"), ("skills", "h1:has-text('Skills')"), ("settings", "h1:has-text('Settings')"), ("chat", ".composer")]:
+                page.click(f"#nav a[data-view={view}]")
+                page.wait_for_selector(marker, timeout=5000)
+                ok(f"navigate to {view}", page.locator(f"#nav a[data-view={view}].active").count() == 1)
+            for t in ["Routing", "Security", "Supabase sync", "Network", "General", "Providers"]:
+                page.goto(base + "#/settings"); page.click(f".tabs button:has-text('{t}')"); page.wait_for_timeout(250)
+            ok("settings tabs render", page.locator("text=Fetch models").count() > 0)
+
+            # Custom provider pointing at the mock + routing (via the app's own modules)
+            page.evaluate("""async (mock) => {
+                const P = await import('./js/providers.js'); const R = await import('./js/routing.js');
+                await P.saveProvider({ id: 'mock', name: 'Mock', kind: 'openai', baseUrl: mock, models: ['rate-limited', 'mock-1'], visionModels: 'mock', enabled: true, secrets: { apiKey: 'test-key' } });
+                const routes = {}; for (const k of Object.keys(R.TASKS)) routes[k] = [['mock', 'rate-limited'], ['mock', 'mock-1']];
+                await R.saveRoutes(routes);
+            }""", f"http://127.0.0.1:{MOCK_PORT}/v1")
+            page.goto(base + "#/settings/providers"); page.reload(wait_until="networkidle"); page.wait_for_selector("summary:has-text('Mock')")
+            page.locator("details.card", has_text="Mock").locator("summary").click()
+            page.locator("details.card", has_text="Mock").locator("button:has-text('Fetch models')").click()
+            page.wait_for_selector("text=mock-2", timeout=5000)
+            ok("fetch models from provider /models", True)
+
+            # Skill: create via UI, persists in IndexedDB across reload
+            page.goto(base + "#/skills"); page.click("button:has-text('New skill')")
+            page.fill(".modal input[placeholder^='e.g.']", "test-skill")
+            page.fill(".modal input[placeholder^='When']", "Testing smoke skill")
+            page.fill(".modal textarea", "# Smoke\nAlways say hi.")
+            page.click(".modal #saveSkill"); page.wait_for_timeout(400)
+            page.reload(wait_until="networkidle")
+            ok("custom skill persists after reload", page.locator(".skill-card[data-skill='test-skill']").count() == 1)
+            n = page.evaluate("async () => (await (await import('./js/db.js')).all('skills')).length")
+            ok("skill stored in IndexedDB", n == 1, f"{n} skill(s)")
+
+            # Connectors: dummy REST (save only) and a real MCP connection to the mock server
+            page.goto(base + "#/connectors"); page.click("button:has-text('Add connector')")
+            page.click(".modal button.card:has-text('REST API')")
+            page.fill(".modal label.f:has-text('Name') input", "Dummy API")
+            page.fill(".modal input[placeholder='https://api.example.com/v1']", "https://example.invalid/api")
+            page.click(".modal button:has-text('Save only')"); page.wait_for_timeout(400)
+            page.click("button:has-text('Add connector')"); page.click(".modal button.card:has-text('MCP server')")
+            page.fill(".modal label.f:has-text('Name') input", "Mock MCP")
+            page.fill(".modal input[placeholder='https://example.com/mcp']", f"http://127.0.0.1:{MOCK_PORT}/mcp")
+            page.fill(".modal label.f:has-text('Bearer token') input", "mcp-secret")
+            page.click(".modal button:has-text('Save & connect')")
+            page.wait_for_selector(".card:has-text('Mock MCP') >> text=1 tools", timeout=8000)
+            ok("MCP initialize + tools/list via Streamable HTTP", True)
+            page.reload(wait_until="networkidle")
+            ok("connectors persist after reload", page.locator(".card:has-text('Dummy API')").count() == 1 and page.locator(".card:has-text('Mock MCP')").count() == 1)
+
+            # Chat: streaming through the router (first candidate 429s -> fallback), markdown + code copy button
+            page.goto(base + "#/chat"); page.fill(".composer textarea", "hello there")
+            page.keyboard.press("Enter")
+            page.wait_for_selector(".bubble:has-text('Hello from')", timeout=15000)
+            page.wait_for_timeout(500)
+            ok("chat streams a reply (with 429 fallback)", page.locator(".meta:has-text('mock-1')").count() > 0)
+            ok("markdown code block with copy", page.locator(".codeblock .cb-copy").count() > 0)
+            # Tool call through MCP
+            page.fill(".composer textarea", "please use tool echo"); page.keyboard.press("Enter")
+            page.wait_for_selector(".bubble:has-text('Tool said: echo: ping')", timeout=15000)
+            ok("tool calling loop executes MCP tool", True)
+            # Image attachment as vision input
+            img = os.path.join(ROOT, "icons", "icon-192.png")
+            page.set_input_files(".composer input[type=file]", img)
+            page.fill(".composer textarea", "what is this image"); page.keyboard.press("Enter")
+            page.wait_for_selector(".bubble:has-text('Images: True')", timeout=15000)
+            ok("image sent as vision input", True)
+            page.reload(wait_until="networkidle")
+            ok("conversation saved and listed", page.locator(".conv").count() >= 1)
+
+            # Builder: plan -> tasks -> review, then ZIP export
+            page.goto(base + "#/builder"); page.fill("input[placeholder^='e.g. Gym']", "Mock Counter")
+            page.fill("textarea", "A counter PWA"); page.click("button:has-text('Plan & build')")
+            page.wait_for_selector(".pill.ok:has-text('done')", timeout=40000)
+            files = page.locator(".tree .node[data-path]").count()
+            ok("builder plans, routes tasks and writes files", files >= 8, f"{files} files")
+            with page.expect_download() as dl:
+                page.click("button:has-text('Export ZIP')")
+            data = open(dl.value.path(), "rb").read()
+            z = zipfile.ZipFile(io.BytesIO(data))
+            names = z.namelist()
+            ok("ZIP export is a valid archive", "mock-counter/index.html" in names and "mock-counter/.github/workflows/pages.yml" in names, f"{len(names)} entries")
+            ok("generated app.js content in ZIP", "localStorage" in z.read("mock-counter/app.js").decode())
+
+            # Vault: passphrase encrypts secrets at rest; lock hides them; unlock restores them
+            v = page.evaluate("""async () => {
+                const V = await import('./js/vault.js'); const D = await import('./js/db.js'); const P = await import('./js/providers.js');
+                await V.setup('correct horse battery', true); await D.resealAll(); P.invalidate();
+                const raw = (await D.rawAll('provider_keys')).find(r => r.id === 'mock');
+                const enc = !!raw.secrets_enc && !raw.secrets && !JSON.stringify(raw).includes('test-key');
+                await V.lock(); const locked = (await D.get('provider_keys', 'mock')).locked === true;
+                let wrong = false; try { await V.unlock('nope nope nope'); } catch { wrong = true; }
+                await V.unlock('correct horse battery', true); const back = (await D.get('provider_keys', 'mock')).secrets.apiKey === 'test-key';
+                return { enc, locked, wrong, back };
+            }""")
+            ok("vault: secrets AES-GCM encrypted at rest", v["enc"], str(v))
+            ok("vault: lock / wrong passphrase / unlock", v["locked"] and v["wrong"] and v["back"])
+            md = page.evaluate("""async () => { const M = await import('./js/markdown.js'); return M.mdToHtml('<img src=x onerror=alert(1)> **b**').html; }""")
+            ok("markdown escapes raw HTML", "<img src=x" not in md and "<strong>b</strong>" in md, md)
+
+            # Responsive layouts
+            for w, hgt, name in [(390, 844, "phone"), (820, 1180, "tablet"), (1280, 860, "desktop")]:
+                page.set_viewport_size({"width": w, "height": hgt})
+                page.goto(base + "#/chat"); page.wait_for_timeout(400)
+                page.screenshot(path=os.path.join(shots, f"chat-{name}.png"))
+            page.set_viewport_size({"width": 390, "height": 844})
+            box = page.locator("#nav").bounding_box()
+            ok("phone: bottom tab bar", box["y"] > 700, str(box))
+            page.goto(base + "#/builder"); page.wait_for_timeout(300); page.screenshot(path=os.path.join(shots, "builder-phone.png"))
+            page.set_viewport_size({"width": 1280, "height": 860})
+            box = page.locator("#nav").bounding_box()
+            ok("desktop: sidebar", box["x"] == 0 and box["height"] > 700, str(box))
+            for v in ["connectors", "skills", "settings"]:
+                page.goto(base + f"#/{v}"); page.wait_for_timeout(300); page.screenshot(path=os.path.join(shots, f"{v}-desktop.png"))
+
+            # PWA: manifest + service worker + offline shell
+            ok("manifest linked", page.evaluate("fetch('./manifest.webmanifest').then(r=>r.json()).then(j=>j.name)") == "Dado")
+            page.evaluate("navigator.serviceWorker.ready.then(()=>true)")
+            ok("service worker active", page.evaluate("navigator.serviceWorker.ready.then(r => !!r.active)"))
+            page.reload(wait_until="networkidle")  # let the SW control the page
+            ctx.set_offline(True)
+            page.reload(wait_until="domcontentloaded"); page.wait_for_timeout(800)
+            ok("offline reload shows app shell", page.locator("#nav a[data-view=chat]").count() == 1 and page.locator(".view").count() == 1)
+            ctx.set_offline(False)
+            browser.close()
+    finally:
+        srv.terminate(); mock.terminate(); shutil.rmtree(site, ignore_errors=True)
+
+    benign = [e for e in errors if "429" in e or "401" in e or "Failed to load resource" in e]
+    real = [e for e in errors if e not in benign]
+    ok("no unexpected console errors", not real, "; ".join(real)[:800])
+    if benign: print("expected network errors (429 fallback test etc.):", len(benign))
+    failed = [r for r in results if not r[1]]
+    print(f"\n{len(results) - len(failed)}/{len(results)} checks passed")
+    json.dump([{"check": n, "pass": c, "detail": d} for n, c, d in results], open(os.path.join(ROOT, "tests", "results.json"), "w"), indent=1)
+    sys.exit(1 if failed else 0)
+
+if __name__ == "__main__":
+    main()

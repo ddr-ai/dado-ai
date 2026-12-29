@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Dado · Signing in…</title>
+<style>body{background:#0f0e14;color:#e9e6f2;font:16px system-ui,sans-serif;display:grid;place-items:center;height:100vh;margin:0}</style>
+</head>
+<body>
+<p id="msg">Finishing sign-in…</p>
+<script>
+  // Hands the authorization code back to the Dado window that opened this popup.
+  (function () {
+    var p = new URLSearchParams(location.search);
+    if (!p.get('code') && !p.get('error') && location.hash.length > 1) p = new URLSearchParams(location.hash.slice(1));
+    var payload = { type: 'dado-oauth', code: p.get('code'), state: p.get('state'), error: p.get('error'), error_description: p.get('error_description') };
+    try { if (window.opener) window.opener.postMessage(payload, location.origin); } catch (e) {}
+    try { new BroadcastChannel('dado-oauth').postMessage(payload); } catch (e) {}
+    try { localStorage.setItem('dado-oauth-result', JSON.stringify(Object.assign({ t: Date.now() }, payload))); } catch (e) {}
+    document.getElementById('msg').textContent = payload.error ? ('Sign-in failed: ' + (payload.error_description || payload.error)) : 'Signed in. You can close this window.';
+    if (!payload.error) setTimeout(function () { window.close(); }, 600);
+  })();
+</script>
+</body>
+</html>

@@ -66,7 +66,7 @@ The OAuth redirect URI comes from the page location, so on Pages it's `https://d
 Tools from every enabled connector go to the model. "Allow without asking" is ON by default. Turn it off for a connector if you want a confirmation dialog before each of its calls. The **global kill switch** turns all tools off at once.
 
 ### Vaaya (free)
-Vaaya gives a free OpenAI-compatible API: base `https://vaaya.ai/api/llm/v1`, models `vaaya/free`, `openai/gpt-oss-120b:free`, `deepseek/deepseek-v4.1-flash:free`, `google/gemma-4-26b-a4b-it:free`, `openai/gpt-oss-20b:free`. Limits: 200,000 tokens/day and 30 requests/min; Dado tracks both on the device and skips Vaaya when either is reached. Get a key at https://vaaya.ai/free-llm-api/key (GitHub sign-in, account 90+ days old). Its chat endpoint sends no CORS headers, so Vaaya ships with **Use CORS proxy** on: deploy `proxy/worker.js` (section 6) and put its URL in Settings → Network.
+Vaaya gives a free OpenAI-compatible API: base `https://vaaya.ai/api/llm/v1`, models `vaaya/free`, `openai/gpt-oss-120b:free`, `deepseek/deepseek-v4.1-flash:free`, `google/gemma-4-26b-a4b-it:free`, `openai/gpt-oss-20b:free`. Limits: 200,000 tokens/day and 30 requests/min; Dado tracks both on the device and skips Vaaya when either is reached. Get a key at https://vaaya.ai/free-llm-api/key (GitHub sign-in, account 90+ days old). Its chat endpoint sends no CORS headers, so Vaaya ships with **Use CORS proxy** on: deploy `proxy/worker.js` (section 6) and put its URL in Settings → Network. Dado's own proxy is deployed at `https://dado-proxy.ddr-ai.workers.dev` (Cloudflare Worker `dado-proxy`, ALLOWED_ORIGINS = ddr-ai.github.io + localhost:8080) and is the default.
 
 ## 6. CORS proxy (Cloudflare Worker)
 

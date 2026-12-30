@@ -4,6 +4,7 @@ import { getSettings, pfetch, httpError, confirmDialog, h, slug, corsHint } from
 import { getClient, dropClient, resultToText, McpAuthError } from './mcp.js';
 import * as oauth from './oauth.js';
 import { TOOL_PACKS } from './catalog.js';
+import { builtinToolDefs, runBuiltin } from './builtins.js';
 
 export async function listConnectors() { return (await db.all('connectors')).sort((a, b) => (a.created_at || '').localeCompare(b.created_at || '')); }
 export async function saveConnector(c) { return db.put('connectors', c); }
@@ -44,7 +45,7 @@ export async function authParts(conn) {
 }
 
 // ---------- MCP ----------
-const mcpUrlOf = (conn) => conn.type === 'oauth' ? conn.config.mcpUrl : conn.config.url;
+const mcpUrlOf = (conn) => conn.type === 'oauth' ? conn.config.mcpUrl : conn.config.keyUrl ? conn.config.keyUrl.replace('{key}', encodeURIComponent(conn.secrets?.urlKey || '')) : conn.config.url;
 export function mcpClientFor(conn) {
   return getClient(conn.id, {
     url: mcpUrlOf(conn), transport: conn.config.transport || 'auto', useProxy: conn.config.useProxy,
@@ -88,6 +89,7 @@ export async function connect(conn, { forceSignIn = false } = {}) {
     if (forceSignIn || !conn.secrets?.tokens) conn = await oauthSignIn(conn);
     return refreshTools(conn);
   }
+  if (conn.type === 'mcp' && conn.config.keyUrl) return refreshTools(conn);
   if (conn.type === 'mcp') {
     if (forceSignIn) { conn = await mcpSignIn(conn); return refreshTools(conn); }
     try { return await refreshTools(conn); }
@@ -207,6 +209,8 @@ export async function refreshTools(conn) {
         if (!conn.config.baseUrl && r.baseUrl) conn.config.baseUrl = new URL(r.baseUrl, conn.config.openapiUrl).href;
       }
       conn.tools = [REQUEST_TOOL, ...ops];
+    } else if (conn.type === 'builtin') {
+      conn.tools = builtinToolDefs(conn.config.builtin);
     } else if (conn.type === 'oauth') {
       if (!conn.secrets?.tokens) { const e = new Error(`Sign in to ${conn.name} to load its tools.`); e.code = 'auth'; throw e; }
       let tools = null;
@@ -254,6 +258,7 @@ export async function executeToolCall(call, tools) {
     if (!ok) return 'The user declined this tool call.';
   }
   try {
+    if (conn.type === 'builtin') return String(await runBuiltin(conn.config.builtin, def.tool.name, call.args));
     if (conn.type === 'mcp' || def.tool.via === 'mcp') {
       try { return resultToText(await mcpClientFor(conn).callTool(def.tool.name, call.args)); }
       catch (e) {

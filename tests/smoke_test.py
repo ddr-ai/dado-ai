@@ -116,6 +116,15 @@ def main():
             page.locator(".card:has-text('OAuth MCP') button:has-text('Sign in')").click()
             page.wait_for_selector(".card:has-text('OAuth MCP') >> text=1 tools", timeout=15000)
             ok("redirect sign-in (installed app) returns and loads tools", "connectors" in page.url and page.evaluate("localStorage.getItem('dado-oauth-pending')") is None)
+            # Built-in connectors: one tap, tools run inside Dado
+            page.locator("details.card:has-text('Built into Dado') button[data-catalog='b-devtools']").first.click()
+            page.wait_for_selector(".card:has-text('Developer tools') >> text=11 tools", timeout=8000)
+            ok("built-in Developer tools added in one tap", True)
+            r = page.evaluate("async () => { const b = await import('./js/builtins.js'); return [await b.runBuiltin('devtools','run_javascript',{code:'console.log(\\'hi\\'); return 6*7'}), await b.runBuiltin('devtools','hash_text',{text:'abc',op:'sha256'}), await b.runBuiltin('markets','loan_payment',{principal:10000,annual_rate:6,years:5})] }")
+            ok("built-in tools run (JS sandbox, hashing, finance math)", "result: 42" in r[0] and "hi" in r[0] and r[1].startswith("ba7816bf") and '193.33' in r[2], r[0].replace("\n"," | "))
+            r = page.evaluate("async () => { const b = await import('./js/builtins.js'); return [await b.runBuiltin('videograb','save_video_file',{url:'https://archive.org/download/sex_madness/sex_madness_512kb.mp4'}), (await b.extractVideoUrls('https://www.youtube.com/watch?v=x')).note] }")
+            ok("video saver offers a Save button and refuses protected sites", "Save video" in r[0] and page.locator(".toast button:has-text('Save video')").count() >= 1 and "won't" in r[1])
+            page.evaluate("document.querySelectorAll('.toast').forEach(t => t.remove())")
             page.reload(wait_until="networkidle")
             ok("connectors persist after reload", page.locator(".card:has-text('Dummy API')").count() == 1 and page.locator(".card:has-text('Mock MCP')").count() == 1)
 

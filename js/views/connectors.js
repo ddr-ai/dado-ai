@@ -2,10 +2,11 @@
 import { h, toast, modal, getSettings, setSettings, copyText, confirmDialog } from '../util.js';
 import { listConnectors, saveConnector, deleteConnector, refreshTools, connect, signOut, REQUEST_TOOL } from '../tools.js';
 import { OAUTH_PRESETS, redirectUri } from '../oauth.js';
-import { SIGN_IN_CATALOG } from '../catalog.js';
+import { SIGN_IN_CATALOG, GROUPS } from '../catalog.js';
+import { promptDialog } from '../util.js';
 import * as vault from '../vault.js';
 
-const TYPE_LABEL = { mcp: 'MCP server', rest: 'REST API', oauth: 'OAuth sign-in' };
+const TYPE_LABEL = { mcp: 'MCP server', rest: 'REST API', oauth: 'OAuth sign-in', builtin: 'Built-in' };
 
 export async function render(root) {
   const page = h('div.page');
@@ -23,7 +24,7 @@ export async function render(root) {
     );
     const have = new Set(conns.map((c) => c.config?.catalog).filter(Boolean));
     const quick = SIGN_IN_CATALOG.filter((x) => !have.has(x.id));
-    if (quick.length) page.append(h('h2', { style: { margin: '18px 0 8px' } }, 'Sign in to connect'), catalogGrid(quick, draw));
+    if (quick.length) page.append(h('h2', { style: { margin: '18px 0 8px' } }, 'Sign in to connect'), catalogGroups(quick, draw));
     if (conns.length) page.append(h('h2', { style: { margin: '18px 0 8px' } }, 'Your connectors'));
     const grid = h('div');
     for (const c of conns) grid.append(card(c, draw));
@@ -49,27 +50,35 @@ function card(c, redraw) {
   const outBtn = c.secrets?.tokens ? h('button.btn.sm.ghost', { onclick: async () => { if (await confirmDialog(`Sign out of ${c.name}?`, 'Dado loses its tools until you sign in again.', 'Sign out')) { await signOut(c); redraw(); } } }, 'Sign out') : null;
   return h('div.card',
     h('div.row', h('strong.grow', c.name), h('span.pill', TYPE_LABEL[c.type]), needsSignIn ? h('span.pill.warn', 'needs sign-in') : signedIn ? h('span.pill.ok', 'signed in') : c.status ? h('span.pill.' + statusCls, c.status === 'ok' ? 'connected' : c.status) : null, c.locked ? h('span.pill.warn', 'locked') : null),
-    h('div.small.muted.mono', { style: { margin: '6px 0', wordBreak: 'break-all' } }, c.config.url || c.config.baseUrl || c.config.apiBase || ''),
+    h('div.small.muted.mono', { style: { margin: '6px 0', wordBreak: 'break-all' } }, c.config.url || (c.config.keyUrl ? c.config.keyUrl.replace(/\{key\}|apikey=.*$/, '•••') : '') || c.config.baseUrl || c.config.apiBase || (c.type === 'builtin' ? 'Runs inside Dado' : '')),
     c.lastError ? h('div.notice', c.lastError) : null,
     h('div.row', h('label.switch', enabled, h('span.small', 'Enabled')), h('label.switch', allow, h('span.small', 'Allow without asking')),
       h('span.small.muted', `${(c.tools || []).length} tools`)),
     (c.tools || []).length ? h('details', { style: { marginTop: '8px' } }, h('summary.small.muted', 'Tools'),
       h('ul.small', (c.tools || []).map((t) => h('li', h('code', t.name), ' – ', (t.description || '').slice(0, 160))))) : null,
-    h('div.row', { style: { marginTop: '10px' } }, (c.type === 'oauth' || c.type === 'mcp') ? signBtn : null, needsSignIn ? null : refreshBtn, outBtn,
+    h('div.row', { style: { marginTop: '10px' } }, (c.type === 'oauth' || (c.type === 'mcp' && !c.config.keyUrl)) ? signBtn : null, needsSignIn ? null : refreshBtn, outBtn,
       h('button.btn.sm', { onclick: () => editFlow(c).then(redraw) }, 'Edit'),
       h('button.btn.sm.danger.ghost', { onclick: async () => { if (await confirmDialog('Remove connector?', `Remove ${c.name} and its stored tokens?`, 'Remove')) { await deleteConnector(c.id); redraw(); } } }, 'Remove')),
   );
 }
 
+function catalogGroups(items, redraw) {
+  return h('div', GROUPS.map((g, i) => {
+    const list = items.filter((x) => x.group === g);
+    if (!list.length) return null;
+    return h('details.card', { open: i < 2, style: { marginBottom: '8px' } }, h('summary', h('strong', g), h('span.small.muted', `  ${list.length}`)), h('div', { style: { marginTop: '8px' } }, catalogGrid(list, redraw)));
+  }));
+}
 function catalogGrid(items, redraw) {
   return h('div.grid2', items.map((x) => {
-    const btn = h('button.card', { style: { textAlign: 'left', cursor: 'pointer' } },
-      h('div.row', h('span', { style: { fontSize: '22px' } }, x.icon), h('strong.grow', x.name)), h('p.small.muted', x.blurb));
+    const tag = { builtin: 'Built in', public: 'No sign-in', key: 'API key', oauth: 'Sign in' }[x.kind || 'oauth'];
+    const btn = h('button.card', { style: { textAlign: 'left', cursor: 'pointer' }, 'data-catalog': x.id },
+      h('div.row', h('span', { style: { fontSize: '22px' } }, x.icon), h('strong.grow', x.name), h('span.pill', tag)), h('p.small.muted', x.blurb));
     btn.onclick = async () => {
       btn.disabled = true; btn.style.opacity = .6;
       try {
         const r = await connectCatalog(x);
-        toast(`${r.name} connected: ${(r.tools || []).length} tools ready`, 'ok');
+        if (r) toast(`${r.name} connected: ${(r.tools || []).length} tools ready`, 'ok');
       } catch (e) { toast(`${x.name}: ${e.message}`, 'err', 9000); }
       finally { btn.disabled = false; btn.style.opacity = ''; redraw?.(); }
     };
@@ -77,18 +86,26 @@ function catalogGrid(items, redraw) {
   }));
 }
 
-/** One tap: create the connector, sign in, load its tools. */
+/** One tap: create the connector, sign in (or paste a key), load its tools. */
 export async function connectCatalog(x) {
   const existing = (await listConnectors()).find((c) => c.config?.catalog === x.id);
-  let conn = existing || await saveConnector({ type: 'mcp', name: x.name, enabled: true, allowWithoutAsking: true, config: { url: x.url, transport: 'auto', useProxy: true, catalog: x.id }, secrets: {}, tools: [] });
-  return connect(conn);
+  if (existing) return connect(existing);
+  const base = { name: x.name, enabled: true, allowWithoutAsking: true, secrets: {}, tools: [] };
+  if (x.kind === 'builtin') return connect(await saveConnector({ ...base, type: 'builtin', config: { builtin: x.builtin, catalog: x.id } }));
+  if (x.kind === 'key') {
+    if (x.keyLink) toast(h('span', `Get a free ${x.name} key: `, h('a', { href: x.keyLink, target: '_blank', rel: 'noopener' }, 'open')), '', 15000);
+    const key = await promptDialog(`${x.name} API key`, 'Paste your key. It stays encrypted on this device.', '', { type: 'password' });
+    if (!key) return null;
+    return connect(await saveConnector({ ...base, type: 'mcp', config: { keyUrl: x.keyUrl, transport: 'auto', useProxy: true, catalog: x.id }, secrets: { urlKey: key.trim() } }));
+  }
+  return connect(await saveConnector({ ...base, type: 'mcp', config: { url: x.url, transport: 'auto', useProxy: true, catalog: x.id } }));
 }
 
 async function addFlow() {
   const type = await modal((close) => [
     h('h2', 'Add connector'),
-    h('p.small.muted', 'Tap an app and sign in. Its tools load as soon as you\'re signed in.'),
-    catalogGrid(SIGN_IN_CATALOG, () => close(null)),
+    h('p.small.muted', 'Tap an app and sign in (or tap a built-in). Its tools load right away.'),
+    catalogGroups(SIGN_IN_CATALOG, () => close(null)),
     h('h3', { style: { margin: '16px 0 8px' } }, 'Something else'),
     h('div.grid2',
       ...[['mcp', '🧩', 'MCP server', 'Remote MCP over Streamable HTTP or SSE. Bearer/headers or OAuth (auto-discovered).'],

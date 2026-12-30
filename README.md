@@ -142,3 +142,7 @@ The test serves the app under `/dado-ai/` and starts `tests/mock_server.py`, whi
 - Builder output is only as good as the models. The review pass catches some problems, not all. Large projects are trimmed to roughly 60 to 90k characters of context per call.
 - Supabase sync resolves conflicts per record (last write wins). Image attachments are stored inline in messages, which makes rows large.
 - Default model IDs follow your list. If a provider renames a model, edit it in Settings or use **Fetch models**.
+
+## Sign in to connect
+
+Connectors → **Sign in to connect** lists official app servers (Zapier, Notion, Linear, Jira & Confluence, Supabase, Cloudflare, Neon, Sentry, Hugging Face, Stripe, PayPal, Canva, Webflow, Wix, monday.com, Granola, plus Context7 and DeepWiki with no account). Tap one and sign in: Dado registers itself with the app automatically (no client ID or key), stores the sign-in, and loads that account's tools for the agent. Signing out removes the tools; Sign in brings them back. In the installed app the sign-in opens in the same window and returns to Dado to finish. OAuth-app sign-ins (GitHub, Google, Slack, Spotify, Microsoft, Notion, Discord, Dropbox, GitLab) also load named tools after sign-in; GitHub uses GitHub's own MCP server with your token.

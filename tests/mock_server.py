@@ -36,7 +36,19 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b)))
         for k, v in (extra or {}).items(): self.send_header(k, v)
         self.end_headers(); self.wfile.write(b)
+    def base(self): return "http://127.0.0.1:%d" % self.server.server_port
     def do_GET(self):
+        from urllib.parse import urlparse, parse_qs, urlencode
+        if self.path.startswith("/.well-known/oauth-protected-resource"):
+            return self.json({"resource": self.base() + "/mcp", "authorization_servers": [self.base()]})
+        if self.path.startswith("/.well-known/oauth-authorization-server"):
+            b = self.base()
+            return self.json({"issuer": b, "authorization_endpoint": b + "/authorize", "token_endpoint": b + "/token", "registration_endpoint": b + "/register", "code_challenge_methods_supported": ["S256"]})
+        if self.path.startswith("/authorize"):
+            q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+            ok = q.get("client_id") == "dado-client" and q.get("code_challenge_method") == "S256"
+            loc = q["redirect_uri"] + "?" + urlencode({"code": "good-code", "state": q.get("state", "")} if ok else {"error": "invalid_request", "state": q.get("state", "")})
+            self.send_response(302); self.send_header("Location", loc); self.send_header("Content-Length", "0"); self.end_headers(); return
         if self.path.startswith("/v1/models"):
             return self.json({"data": [{"id": "mock-1"}, {"id": "mock-2"}, {"id": "whisper-large-v3-turbo"}, {"id": "busy-model"}]})
         self.json({"error": "not found"}, 404)
@@ -54,7 +66,16 @@ class H(BaseHTTPRequestHandler):
             out.append({"id": "x", "model": model, "choices": [{"index": 0, "delta": {"content": text[i:i+step]}}]})
         return out
     def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}"
+        if self.path.startswith("/token"):
+            from urllib.parse import parse_qs
+            f = {k: v[0] for k, v in parse_qs(raw.decode()).items()}
+            if f.get("code") == "good-code" and f.get("code_verifier"):
+                return self.json({"access_token": "mcp-secret", "token_type": "Bearer", "expires_in": 3600, "refresh_token": "r1"})
+            return self.json({"error": "invalid_grant"}, 400)
+        body = json.loads(raw)
+        if self.path.startswith("/register"):
+            return self.json({"client_id": "dado-client"}, 201)
         if self.path.startswith("/v1/chat/completions"):
             if self.headers.get("Authorization") != "Bearer test-key":
                 return self.json({"error": {"message": "bad key"}}, 401)

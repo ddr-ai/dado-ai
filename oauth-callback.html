@@ -17,6 +17,11 @@
     try { if (window.opener) window.opener.postMessage(payload, location.origin); } catch (e) {}
     try { new BroadcastChannel('dado-oauth').postMessage(payload); } catch (e) {}
     try { localStorage.setItem('dado-oauth-result', JSON.stringify(Object.assign({ t: Date.now() }, payload))); } catch (e) {}
+    // Redirect sign-in (installed app): this tab is Dado itself, so go straight back and let it finish.
+    try {
+      var pend = JSON.parse(localStorage.getItem('dado-oauth-pending') || 'null');
+      if (pend && pend.state === payload.state) { document.getElementById('msg').textContent = 'Signed in. Returning to Dado…'; location.replace('./' + (pend.back || '#/connectors')); return; }
+    } catch (e) {}
     document.getElementById('msg').textContent = payload.error ? ('Sign-in failed: ' + (payload.error_description || payload.error)) : 'Signed in. You can close this window.';
     if (!payload.error) setTimeout(function () { window.close(); }, 600);
   })();

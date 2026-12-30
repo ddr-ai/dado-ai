@@ -160,6 +160,15 @@ function setupLiveUpdates() {
   navigator.serviceWorker?.addEventListener('controllerchange', () => { if (hadController && !busy()) applyUpdate(); });
 }
 
+/** A sign-in that left the app (installed PWA) lands back here: finish it and load the tools. */
+async function finishSignIn() {
+  try {
+    const { resumeSignIn } = await import('./tools.js');
+    const c = await resumeSignIn();
+    if (c) { toast(`Signed in to ${c.name}: ${(c.tools || []).length} tools ready`, 'ok'); if (/connectors/.test(location.hash)) route(); }
+  } catch (e) { toast(e.message, 'err', 9000); if (/connectors/.test(location.hash)) route(); }
+}
+
 async function boot() {
   if (window.__dadoBooted) return; // never wire the UI twice (a second copy of this module would toggle the menu shut)
   window.__dadoBooted = true;
@@ -175,6 +184,7 @@ async function boot() {
   window.addEventListener('hashchange', route);
   if (!location.hash) history.replaceState(null, '', '#/chat');
   await route();
+  finishSignIn();
   supa.init(); // async; never blocks the UI
   const v = vault.status();
   if (v.setup && !v.unlocked) unlockPrompt();

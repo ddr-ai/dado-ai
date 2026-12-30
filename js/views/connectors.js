@@ -1,7 +1,8 @@
 // Connectors: MCP servers, REST APIs (+OpenAPI), OAuth 2.0 sign-ins. Every connector's tools go to the agent.
 import { h, toast, modal, getSettings, setSettings, copyText, confirmDialog } from '../util.js';
-import { listConnectors, saveConnector, deleteConnector, refreshTools, mcpSignIn, REQUEST_TOOL } from '../tools.js';
-import { OAUTH_PRESETS, authorize, redirectUri } from '../oauth.js';
+import { listConnectors, saveConnector, deleteConnector, refreshTools, connect, signOut, REQUEST_TOOL } from '../tools.js';
+import { OAUTH_PRESETS, redirectUri } from '../oauth.js';
+import { SIGN_IN_CATALOG } from '../catalog.js';
 import * as vault from '../vault.js';
 
 const TYPE_LABEL = { mcp: 'MCP server', rest: 'REST API', oauth: 'OAuth sign-in' };
@@ -15,12 +16,15 @@ export async function render(root) {
     page.innerHTML = '';
     const kill = h('input', { type: 'checkbox', checked: s.killSwitch, onchange: () => { setSettings({ killSwitch: kill.checked }); toast(kill.checked ? 'All tool use disabled' : 'Tools re-enabled', kill.checked ? 'err' : 'ok'); draw(); } });
     page.append(
-      h('div.row', h('div.grow', h('h1', 'Connectors'), h('p.sub', 'Connect MCP servers, REST APIs and accounts. Their tools are given to the agent in Chat (and Builder skills). No limit on how many.')),
+      h('div.row', h('div.grow', h('h1', 'Connectors'), h('p.sub', 'Sign in to an app and Dado gets its tools right away. You can also add any MCP server or REST API. No limit on how many.')),
         h('button.btn.primary', { onclick: () => addFlow().then(draw) }, '＋ Add connector')),
       h('div.card.row', h('label.switch', kill, h('strong', 'Global kill switch')), h('span.small.muted.grow', 'When on, the agent gets no tools at all and no tool call runs.')),
       !vault.status().setup ? h('div.notice', 'Tokens are stored unencrypted on this device until you set a passphrase in Settings. They are never synced unencrypted.') : null,
     );
-    if (!conns.length) page.append(h('div.empty', h('div', { style: { fontSize: '36px' } }, '🔌'), h('p', 'No connectors yet. Add an MCP server, a REST API, or sign in to an account.')));
+    const have = new Set(conns.map((c) => c.config?.catalog).filter(Boolean));
+    const quick = SIGN_IN_CATALOG.filter((x) => !have.has(x.id));
+    if (quick.length) page.append(h('h2', { style: { margin: '18px 0 8px' } }, 'Sign in to connect'), catalogGrid(quick, draw));
+    if (conns.length) page.append(h('h2', { style: { margin: '18px 0 8px' } }, 'Your connectors'));
     const grid = h('div');
     for (const c of conns) grid.append(card(c, draw));
     page.append(grid);
@@ -35,39 +39,61 @@ function card(c, redraw) {
   const busy = (btn, fn) => async () => { btn.disabled = true; const t = btn.textContent; btn.textContent = '…'; try { await fn(); } catch (e) { toast(e.message, 'err', 8000); } finally { btn.disabled = false; btn.textContent = t; redraw(); } };
   const refreshBtn = h('button.btn.sm', 'Refresh tools');
   refreshBtn.onclick = busy(refreshBtn, async () => { await refreshTools(c); toast(`${c.name}: ${c.tools.length} tools`, 'ok'); });
-  const signBtn = h('button.btn.sm', c.type === 'oauth' ? (c.secrets?.tokens ? 'Re-sign in' : 'Sign in') : 'Sign in (OAuth)');
+  const signedIn = !!c.secrets?.tokens;
+  const needsSignIn = c.status === 'auth' || (c.type === 'oauth' && !c.secrets?.tokens);
+  const signBtn = h('button.btn.sm' + (needsSignIn ? '.primary' : ''), needsSignIn ? 'Sign in' : 'Re-sign in');
   signBtn.onclick = busy(signBtn, async () => {
-    if (c.type === 'oauth') await oauthSignIn(c); else { await mcpSignIn(c); }
-    await refreshTools(c); toast(`Signed in to ${c.name}`, 'ok');
+    const r = await connect(c, { forceSignIn: true });
+    toast(`Signed in to ${r.name}: ${(r.tools || []).length} tools ready`, 'ok');
   });
+  const outBtn = c.secrets?.tokens ? h('button.btn.sm.ghost', { onclick: async () => { if (await confirmDialog(`Sign out of ${c.name}?`, 'Dado loses its tools until you sign in again.', 'Sign out')) { await signOut(c); redraw(); } } }, 'Sign out') : null;
   return h('div.card',
-    h('div.row', h('strong.grow', c.name), h('span.pill', TYPE_LABEL[c.type]), c.status ? h('span.pill.' + statusCls, c.status === 'auth' ? 'needs sign-in' : c.status) : null, c.locked ? h('span.pill.warn', 'locked') : null),
+    h('div.row', h('strong.grow', c.name), h('span.pill', TYPE_LABEL[c.type]), needsSignIn ? h('span.pill.warn', 'needs sign-in') : signedIn ? h('span.pill.ok', 'signed in') : c.status ? h('span.pill.' + statusCls, c.status === 'ok' ? 'connected' : c.status) : null, c.locked ? h('span.pill.warn', 'locked') : null),
     h('div.small.muted.mono', { style: { margin: '6px 0', wordBreak: 'break-all' } }, c.config.url || c.config.baseUrl || c.config.apiBase || ''),
     c.lastError ? h('div.notice', c.lastError) : null,
     h('div.row', h('label.switch', enabled, h('span.small', 'Enabled')), h('label.switch', allow, h('span.small', 'Allow without asking')),
       h('span.small.muted', `${(c.tools || []).length} tools`)),
     (c.tools || []).length ? h('details', { style: { marginTop: '8px' } }, h('summary.small.muted', 'Tools'),
       h('ul.small', (c.tools || []).map((t) => h('li', h('code', t.name), ' – ', (t.description || '').slice(0, 160))))) : null,
-    h('div.row', { style: { marginTop: '10px' } }, refreshBtn, (c.type === 'oauth' || c.type === 'mcp') ? signBtn : null,
+    h('div.row', { style: { marginTop: '10px' } }, (c.type === 'oauth' || c.type === 'mcp') ? signBtn : null, needsSignIn ? null : refreshBtn, outBtn,
       h('button.btn.sm', { onclick: () => editFlow(c).then(redraw) }, 'Edit'),
       h('button.btn.sm.danger.ghost', { onclick: async () => { if (await confirmDialog('Remove connector?', `Remove ${c.name} and its stored tokens?`, 'Remove')) { await deleteConnector(c.id); redraw(); } } }, 'Remove')),
   );
 }
 
-async function oauthSignIn(c) {
-  const preset = OAUTH_PRESETS[c.config.preset] || {};
-  const tokens = await authorize({ ...c.config, clientSecret: c.secrets?.clientSecret, extra: preset.extra, userScopes: c.config.userScopes, tokenAuth: preset.tokenAuth });
-  c.secrets = { ...(c.secrets || {}), tokens };
-  await saveConnector(c);
+function catalogGrid(items, redraw) {
+  return h('div.grid2', items.map((x) => {
+    const btn = h('button.card', { style: { textAlign: 'left', cursor: 'pointer' } },
+      h('div.row', h('span', { style: { fontSize: '22px' } }, x.icon), h('strong.grow', x.name)), h('p.small.muted', x.blurb));
+    btn.onclick = async () => {
+      btn.disabled = true; btn.style.opacity = .6;
+      try {
+        const r = await connectCatalog(x);
+        toast(`${r.name} connected: ${(r.tools || []).length} tools ready`, 'ok');
+      } catch (e) { toast(`${x.name}: ${e.message}`, 'err', 9000); }
+      finally { btn.disabled = false; btn.style.opacity = ''; redraw?.(); }
+    };
+    return btn;
+  }));
+}
+
+/** One tap: create the connector, sign in, load its tools. */
+export async function connectCatalog(x) {
+  const existing = (await listConnectors()).find((c) => c.config?.catalog === x.id);
+  let conn = existing || await saveConnector({ type: 'mcp', name: x.name, enabled: true, allowWithoutAsking: true, config: { url: x.url, transport: 'auto', useProxy: true, catalog: x.id }, secrets: {}, tools: [] });
+  return connect(conn);
 }
 
 async function addFlow() {
   const type = await modal((close) => [
     h('h2', 'Add connector'),
+    h('p.small.muted', 'Tap an app and sign in. Its tools load as soon as you\'re signed in.'),
+    catalogGrid(SIGN_IN_CATALOG, () => close(null)),
+    h('h3', { style: { margin: '16px 0 8px' } }, 'Something else'),
     h('div.grid2',
       ...[['mcp', '🧩', 'MCP server', 'Remote MCP over Streamable HTTP or SSE. Bearer/headers or OAuth (auto-discovered).'],
         ['rest', '🌐', 'REST API', 'Any HTTP API: API key, bearer or basic auth. Optional OpenAPI spec → tools.'],
-        ['oauth', '🔑', 'Sign in with OAuth', 'GitHub, Google, Notion, Slack, Spotify… or any OAuth 2.0 provider.']]
+        ['oauth', '🔑', 'Sign in with your own OAuth app', 'GitHub, Google, Slack, Spotify, Microsoft… with your client ID. Tools load after sign-in.']]
         .map(([k, ico, t, d]) => h('button.card', { style: { textAlign: 'left', cursor: 'pointer' }, onclick: () => close(k) }, h('div', { style: { fontSize: '24px' } }, ico), h('strong', t), h('p.small.muted', d)))),
     h('div.row.end', h('button.btn', { onclick: () => close(null) }, 'Cancel'))]);
   if (!type) return;
@@ -154,7 +180,7 @@ async function editFlow(c, isNew = false) {
       }
       if (c.type === 'oauth') {
         const p = OAUTH_PRESETS[f.preset.value];
-        Object.assign(out.config, { preset: f.preset.value, clientId: f.clientId.value.trim(), authUrl: f.authUrl.value.trim(), tokenUrl: f.tokenUrl.value.trim(), scopes: f.scopes.value.trim(), apiBase: f.apiBase.value.trim(), userScopes: p.userScopes, defaultHeaders: p.defaultHeaders });
+        Object.assign(out.config, { preset: f.preset.value, clientId: f.clientId.value.trim(), authUrl: f.authUrl.value.trim(), tokenUrl: f.tokenUrl.value.trim(), scopes: f.scopes.value.trim(), apiBase: f.apiBase.value.trim(), userScopes: p.userScopes, defaultHeaders: p.defaultHeaders, mcpUrl: p.mcpUrl });
         out.secrets.clientSecret = f.clientSecret.value.trim() || undefined;
       }
       if (c.type !== 'mcp' && !(out.tools || []).length) out.tools = [REQUEST_TOOL];
@@ -169,31 +195,16 @@ async function editFlow(c, isNew = false) {
       saveBtn.disabled = true; status.style.color = ''; status.textContent = 'Saving…';
       try {
         rec = await saveConnector(rec);
-        if (c.type === 'oauth') {
-          if (isNew || !rec.secrets?.tokens) {
-            if (accountMode === 'create') {
-              const p = OAUTH_PRESETS[rec.config.preset];
-              if (p.signupUrl) window.open(p.signupUrl, '_blank', 'noopener');
-              status.innerHTML = '';
-              const cont = h('button.btn.primary', 'I have created my account. Continue to sign in');
-              status.append(h('p', 'Finish signing up in the new tab, then:'), cont);
-              await new Promise((r) => { cont.onclick = r; });
-            }
-            status.textContent = 'Waiting for sign-in in the popup…';
-            await oauthSignIn(rec);
-          }
-          await refreshTools(rec);
-        } else {
-          status.textContent = 'Connecting…';
-          try { await refreshTools(rec); }
-          catch (e) {
-            if (c.type === 'mcp' && e.code === 'auth') {
-              status.textContent = 'Server requires sign-in. Opening OAuth popup…';
-              rec = await mcpSignIn(rec, e.wwwAuth);
-              await refreshTools(rec);
-            } else throw e;
-          }
+        if (c.type === 'oauth' && (isNew || !rec.secrets?.tokens) && accountMode === 'create') {
+          const p = OAUTH_PRESETS[rec.config.preset];
+          if (p.signupUrl) window.open(p.signupUrl, '_blank', 'noopener');
+          status.innerHTML = '';
+          const cont = h('button.btn.primary', 'I have created my account. Continue to sign in');
+          status.append(h('p', 'Finish signing up in the new tab, then:'), cont);
+          await new Promise((r) => { cont.onclick = r; });
         }
+        status.textContent = c.type === 'rest' ? 'Connecting…' : 'Signing in…';
+        rec = await connect(rec);
         toast(`${rec.name} connected (${(rec.tools || []).length} tools)`, 'ok');
         close(rec);
       } catch (e) {

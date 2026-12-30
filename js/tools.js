@@ -3,6 +3,7 @@ import * as db from './db.js';
 import { getSettings, pfetch, httpError, confirmDialog, h, slug, corsHint } from './util.js';
 import { getClient, dropClient, resultToText, McpAuthError } from './mcp.js';
 import * as oauth from './oauth.js';
+import { TOOL_PACKS } from './catalog.js';
 
 export async function listConnectors() { return (await db.all('connectors')).sort((a, b) => (a.created_at || '').localeCompare(b.created_at || '')); }
 export async function saveConnector(c) { return db.put('connectors', c); }
@@ -43,9 +44,10 @@ export async function authParts(conn) {
 }
 
 // ---------- MCP ----------
+const mcpUrlOf = (conn) => conn.type === 'oauth' ? conn.config.mcpUrl : conn.config.url;
 export function mcpClientFor(conn) {
   return getClient(conn.id, {
-    url: conn.config.url, transport: conn.config.transport || 'auto', useProxy: conn.config.useProxy,
+    url: mcpUrlOf(conn), transport: conn.config.transport || 'auto', useProxy: conn.config.useProxy,
     headers: conn.config.headers || {}, getAuth: async () => (await authParts(conn)).headers,
   });
 }
@@ -55,15 +57,64 @@ export async function mcpSignIn(conn, wwwAuth) {
   const disc = await oauth.discoverMcpAuth(conn.config.url, wwwAuth, useProxy);
   let clientId = conn.config.oauth?.clientId, clientSecret = conn.secrets?.clientSecret;
   if (!clientId) {
-    if (!disc.registrationUrl) throw new Error('Server needs OAuth but offers no dynamic client registration. Enter a client ID in the connector settings.');
+    if (!disc.registrationUrl) throw new Error('This server needs sign-in but offers no automatic app registration. Enter an OAuth client ID in the connector settings.');
     ({ clientId, clientSecret } = await oauth.registerClient(disc.registrationUrl, useProxy));
   }
   const cfg = { authUrl: disc.authUrl, tokenUrl: disc.tokenUrl, clientId, scopes: conn.config.oauth?.scopes || disc.scopes, resource: disc.resource, useProxy };
-  const tokens = await oauth.authorize({ ...cfg, clientSecret });
   conn.config.oauth = cfg;
-  conn.secrets = { ...(conn.secrets || {}), tokens, ...(clientSecret ? { clientSecret } : {}) };
+  if (clientSecret) conn.secrets = { ...(conn.secrets || {}), clientSecret };
+  await saveConnector(conn);
+  const tokens = await oauth.authorize({ ...cfg, clientSecret }, { connectorId: conn.id });
+  return storeTokens(conn, tokens);
+}
+/** Signs in to an OAuth-app connector (GitHub, Google, Slack…). */
+export async function oauthSignIn(conn) {
+  const preset = oauth.OAUTH_PRESETS[conn.config.preset] || {};
+  const tokens = await oauth.authorize({ ...conn.config, clientSecret: conn.secrets?.clientSecret, extra: preset.extra, userScopes: conn.config.userScopes, tokenAuth: preset.tokenAuth }, { connectorId: conn.id });
+  return storeTokens(conn, tokens);
+}
+async function storeTokens(conn, tokens) {
+  conn.secrets = { ...(conn.secrets || {}), tokens };
+  conn.status = 'ok'; conn.lastError = '';
   dropClient(conn.id);
   return saveConnector(conn);
+}
+/**
+ * Signing in is how a connector connects: one call signs in (when needed) and loads the account's tools.
+ * MCP: tries the server; on 401 runs discovery + registration + sign-in. OAuth app: signs in, then loads tools.
+ */
+export async function connect(conn, { forceSignIn = false } = {}) {
+  if (conn.type === 'oauth') {
+    if (forceSignIn || !conn.secrets?.tokens) conn = await oauthSignIn(conn);
+    return refreshTools(conn);
+  }
+  if (conn.type === 'mcp') {
+    if (forceSignIn) { conn = await mcpSignIn(conn); return refreshTools(conn); }
+    try { return await refreshTools(conn); }
+    catch (e) { if (e.code !== 'auth') throw e; conn = await mcpSignIn(conn, e.wwwAuth); return refreshTools(conn); }
+  }
+  return refreshTools(conn);
+}
+/** Forgets the account: tokens and tools go, the connector stays so one tap signs in again. */
+export async function signOut(conn) {
+  if (conn.secrets) { delete conn.secrets.tokens; }
+  conn.tools = []; conn.status = 'auth'; conn.lastError = '';
+  dropClient(conn.id);
+  return saveConnector(conn);
+}
+/** Finishes a sign-in that left the app (installed PWA redirect). Returns the connected connector or null. */
+export async function resumeSignIn() {
+  let r;
+  try { r = await oauth.resumeRedirect(); }
+  catch (e) {
+    if (e.ctx?.connectorId) { const c = await db.get('connectors', e.ctx.connectorId); if (c) { c.status = 'auth'; c.lastError = e.message; await saveConnector(c); } }
+    throw e;
+  }
+  if (!r?.ctx?.connectorId) return null;
+  let conn = await db.get('connectors', r.ctx.connectorId);
+  if (!conn) throw new Error('The connector you signed in to was removed.');
+  conn = await storeTokens(conn, r.tokens);
+  return refreshTools(conn);
 }
 
 // ---------- REST / OpenAPI ----------
@@ -156,6 +207,14 @@ export async function refreshTools(conn) {
         if (!conn.config.baseUrl && r.baseUrl) conn.config.baseUrl = new URL(r.baseUrl, conn.config.openapiUrl).href;
       }
       conn.tools = [REQUEST_TOOL, ...ops];
+    } else if (conn.type === 'oauth') {
+      if (!conn.secrets?.tokens) { const e = new Error(`Sign in to ${conn.name} to load its tools.`); e.code = 'auth'; throw e; }
+      let tools = null;
+      if (conn.config.mcpUrl) {
+        try { tools = (await mcpClientFor(conn).listTools()).map((t) => ({ name: t.name, description: t.description || '', inputSchema: t.inputSchema || { type: 'object', properties: {} }, via: 'mcp' })); }
+        catch (e) { dropClient(conn.id); console.warn('MCP tools unavailable for', conn.name, e.message); }
+      }
+      conn.tools = [...(tools || TOOL_PACKS[conn.config.preset] || []), REQUEST_TOOL];
     } else conn.tools = [REQUEST_TOOL];
     conn.status = 'ok'; conn.lastError = '';
   } catch (e) {
@@ -174,6 +233,7 @@ export async function agentTools({ onlyConnectorIds, includeConnectorIds = [] } 
   const out = [];
   for (const c of await listConnectors()) {
     if ((!c.enabled && !includeConnectorIds.includes(c.id)) || c.locked) continue;
+    if (c.type === 'oauth' && !c.secrets?.tokens) continue; // not signed in: no tools
     if (onlyConnectorIds && !onlyConnectorIds.includes(c.id)) continue;
     for (const t of c.tools || []) {
       out.push({ name: toolName(c, t), description: `[${c.name}] ${t.description || t.name}`.slice(0, 1000), parameters: t.inputSchema || { type: 'object', properties: {} }, connectorId: c.id, tool: t });
@@ -194,9 +254,12 @@ export async function executeToolCall(call, tools) {
     if (!ok) return 'The user declined this tool call.';
   }
   try {
-    if (conn.type === 'mcp') {
+    if (conn.type === 'mcp' || def.tool.via === 'mcp') {
       try { return resultToText(await mcpClientFor(conn).callTool(def.tool.name, call.args)); }
-      catch (e) { if (e instanceof McpAuthError) return `Authorization required: open Connectors and press "Sign in" on ${conn.name}.`; throw e; }
+      catch (e) {
+        if (e instanceof McpAuthError) { conn.status = 'auth'; conn.lastError = 'Signed out. Tap Sign in.'; await saveConnector(conn); return `Not signed in: ask the user to open Connectors and tap "Sign in" on ${conn.name}.`; }
+        throw e;
+      }
     }
     if (def.tool.op) return await runOpenApiOp(conn, def.tool.op, call.args || {});
     return await restRequest(conn, call.args || {});

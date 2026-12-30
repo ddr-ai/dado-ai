@@ -1,6 +1,6 @@
 // LLM provider registry and streaming adapters (OpenAI-compatible + native Gemini). All calls go straight from the browser.
 import * as db from './db.js';
-import { pfetch, httpError, sse, uid, corsHint } from './util.js';
+import { pfetch, httpError, sse, uid, corsHint, getSettings } from './util.js';
 
 export const DEFAULT_PROVIDERS = [
   { id: 'gemini', name: 'Google Gemini', kind: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
@@ -15,6 +15,10 @@ export const DEFAULT_PROVIDERS = [
   { id: 'openrouter', name: 'OpenRouter', kind: 'openai', baseUrl: 'https://openrouter.ai/api/v1',
     models: ['auto:free'], visionModels: '', enabled: true, builtin: true, freeOnly: true,
     keyUrl: 'https://openrouter.ai/settings/keys', note: '":free" models. "auto:free" picks the largest-context free model. Fallback / long context.' },
+  { id: 'vaaya', name: 'Vaaya', kind: 'openai', baseUrl: 'https://vaaya.ai/api/llm/v1',
+    models: ['vaaya/free', 'openai/gpt-oss-120b:free', 'deepseek/deepseek-v4.1-flash:free', 'google/gemma-4-26b-a4b-it:free', 'openai/gpt-oss-20b:free'],
+    visionModels: '', enabled: true, builtin: true, freeOnly: true, useProxy: true, limits: { rpm: 30, tpd: 200000 },
+    keyUrl: 'https://vaaya.ai/free-llm-api/key', note: 'Free: 200,000 tokens/day, 30 requests/min, no card (GitHub sign-in). Its API sends no CORS headers, so it goes through your CORS proxy (Settings → Network).' },
   { id: 'mistral', name: 'Mistral', kind: 'openai', baseUrl: 'https://api.mistral.ai/v1',
     models: ['mistral-small-latest', 'codestral-latest'], visionModels: 'pixtral|small|medium', enabled: false, builtin: true,
     keyUrl: 'https://console.mistral.ai/api-keys', note: 'Optional. Free "Experiment" plan.' },
@@ -27,6 +31,7 @@ export async function listProviders(force = false) {
   const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
   // Seed built-ins on first run; keep the user's edits afterwards.
   for (const d of DEFAULT_PROVIDERS) if (!byId[d.id]) byId[d.id] = await db.put('provider_keys', { ...d, secrets: {} });
+    else if (d.limits && !byId[d.id].limits) byId[d.id] = { ...byId[d.id], limits: d.limits };
   const order = DEFAULT_PROVIDERS.map((d) => d.id);
   cache = Object.values(byId).sort((a, b) => (order.indexOf(a.id) + 1 || 99) - (order.indexOf(b.id) + 1 || 99));
   return cache;
@@ -46,7 +51,7 @@ export function supportsVision(p, model) {
 
 // ---------- model lists ----------
 // Model IDs that are not text chat models (speech, TTS, embeddings, safety classifiers, image/video/music generators, realtime-only).
-const NON_CHAT = /whisper|(^|[-/_])tts|text-to-speech|speech|transcri|audio|embed|guard|moderation|rerank|imagen|image-generation|-image($|-)|(^|[-/])veo|lyria|(^|[-/])aqa($|-)|orpheus|playai|dall-?e|sora|native-audio|(^|[-/])live($|-)|computer-use|robotics|(^|[-/])clip|ocr/i;
+const NON_CHAT = /whisper|(^|[-/_])tts|text-to-speech|speech|transcri|audio|embed|guard|moderation|rerank|imagen|image-generation|-image($|-)|(^|[-/])veo|lyria|(^|[-/])aqa($|-)|orpheus|kokoro|playai|dall-?e|sora|native-audio|(^|[-/])live($|-)|computer-use|robotics|(^|[-/])clip|ocr/i;
 export function isChatModel(id) { return !NON_CHAT.test(String(id || '')); }
 
 export async function fetchModels(p, { all = false } = {}) {
@@ -183,6 +188,7 @@ function openaiSchema(s) {
 export async function chat(opts) {
   const p = opts.provider;
   if (!hasKey(p)) { const e = new Error(`${p.name}: no API key set (Settings → Providers)`); e.code = 'nokey'; throw e; }
+  if (p.useProxy && !getSettings().corsProxy) { const e = new Error(`${p.name}: needs a CORS proxy. Add your proxy URL in Settings → Network.`); e.code = 'noproxy'; e.status = 412; throw e; }
   const model = await resolveModel(p, opts.model, !!opts.tools?.length);
   try {
     return p.kind === 'gemini' ? await geminiChat(p, model, opts) : await openaiChat(p, model, opts);

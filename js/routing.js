@@ -1,6 +1,7 @@
 // Task-type → model routing with automatic fallback across providers.
 import * as db from './db.js';
 import { listProviders, chat, hasKey, supportsVision, isChatModel } from './providers.js';
+import * as limits from './limits.js';
 
 export const TASKS = {
   chat: 'General chat',
@@ -15,15 +16,15 @@ export const TASKS = {
 };
 
 export const DEFAULT_ROUTES = {
-  chat: [['gemini', 'gemini-3.8-flash'], ['groq', 'openai/gpt-oss-120b'], ['cerebras', 'gpt-oss-120b']],
+  chat: [['gemini', 'gemini-3.8-flash'], ['groq', 'openai/gpt-oss-120b'], ['cerebras', 'gpt-oss-120b'], ['vaaya', 'vaaya/free']],
   plan: [['gemini', 'gemini-3.8-flash'], ['gemini', 'gemini-4-hydrogen'], ['groq', 'openai/gpt-oss-120b']],
   frontend: [['cerebras', 'qwen-3.8-27b'], ['cerebras', 'gpt-oss-120b'], ['groq', 'qwen/qwen3.8-27b']],
   backend: [['cerebras', 'gpt-oss-120b'], ['cerebras', 'qwen-3.8-27b'], ['groq', 'openai/gpt-oss-120b']],
   review: [['groq', 'openai/gpt-oss-120b'], ['cerebras', 'gpt-oss-120b'], ['gemini', 'gemini-3.8-flash']],
-  docs: [['groq', 'openai/gpt-oss-120b'], ['gemini', 'gemini-3.8-flash']],
+  docs: [['groq', 'openai/gpt-oss-120b'], ['gemini', 'gemini-3.8-flash'], ['vaaya', 'vaaya/free']],
   vision: [['gemini', 'gemini-3.8-flash'], ['gemini', 'gemini-4-hydrogen']],
-  longctx: [['gemini', 'gemini-3.8-flash'], ['openrouter', 'auto:free']],
-  fallback: [['openrouter', 'auto:free'], ['mistral', 'mistral-small-latest']],
+  longctx: [['gemini', 'gemini-3.8-flash'], ['openrouter', 'auto:free'], ['vaaya', 'deepseek/deepseek-v4.1-flash:free']],
+  fallback: [['openrouter', 'auto:free'], ['vaaya', 'vaaya/free'], ['mistral', 'mistral-small-latest']],
 };
 
 export async function getRoutes() {
@@ -58,6 +59,8 @@ function noteFailure(pid, model, e) {
   if (e?.status === 503 || /overloaded|high demand|unavailable/i.test(msg)) ms = 3 * 60e3;
   if (e?.status === 404 || /not support|does not exist|not found|decommissioned|deprecated|invalid model/i.test(msg)) ms = 24 * 3600e3;
   if (e?.status === 401 || e?.status === 403) ms = 10 * 60e3;
+  if (e?.status === 429) ms = 60e3;
+  if (e?.code === 'noproxy') ms = 10 * 60e3;
   cooldown.set(ck(pid, model), Date.now() + ms);
 }
 const cooling = (pid, m) => (cooldown.get(ck(pid, m)) || 0) > Date.now();
@@ -120,9 +123,12 @@ export async function routedChat(opts) {
     const p = byId[pid];
     if (!p) { errors.push(`${pid}: provider not found`); continue; }
     if (!opts.explicit && (!p.enabled || !hasKey(p))) { errors.push(`${p.name}: ${p.enabled ? 'no key' : 'disabled'} (skipped)`); continue; }
+    const inTok = limits.estTokens(JSON.stringify(opts.messages || '') + (opts.system || ''));
+    const why = limits.blocked(p, inTok);
+    if (why) { errors.push(why + ' (skipped)'); continue; }
     let streamed = false;
     opts.onAttempt?.({ provider: p, model });
-    const call = () => chat({ ...opts, provider: p, model, onDelta: (d, full) => { streamed = true; opts.onDelta?.(d, full); } });
+    const call = () => { limits.noteRequest(p); return chat({ ...opts, provider: p, model, onDelta: (d, full) => { streamed = true; opts.onDelta?.(d, full); } }); };
     try {
       let r;
       try { r = await call(); }
@@ -132,9 +138,11 @@ export async function routedChat(opts) {
         await new Promise((ok) => setTimeout(ok, 1500));
         r = await call();
       }
+      limits.noteTokens(p, inTok + limits.estTokens(r.text) + limits.estTokens(JSON.stringify(r.toolCalls || [])));
       return { ...r, provider: p.id, providerName: p.name, errors };
     } catch (e) {
       if (!retriable(e) || streamed) throw e;
+      if (e.status === 429 && /day|daily|token/i.test(e.message || '')) limits.exhaustToday(p);
       noteFailure(p.id, model, e);
       errors.push(e.message);
       opts.onFallback?.({ provider: p, model, error: e });

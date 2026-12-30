@@ -161,6 +161,8 @@ function setupLiveUpdates() {
 }
 
 async function boot() {
+  if (window.__dadoBooted) return; // never wire the UI twice (a second copy of this module would toggle the menu shut)
+  window.__dadoBooted = true;
   setupFab();
   setupLiveUpdates();
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {

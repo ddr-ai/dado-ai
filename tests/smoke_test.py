@@ -30,6 +30,7 @@ def main():
             page.on("console", lambda m: errors.append(f"console.{m.type}: {m.text}") if m.type == "error" else None)
             page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
             page.goto(base, wait_until="networkidle")
+            if os.environ.get("HIDE_TOASTS"): page.add_style_tag(content=".toasts{display:none!important}")
             ok("app loads with title Dado", "Dado" in page.title(), page.title())
             ok("chat view renders", page.locator("text=what are we making").count() > 0)
 

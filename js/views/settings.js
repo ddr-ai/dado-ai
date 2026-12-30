@@ -3,6 +3,7 @@ import { h, toast, getSettings, setSettings, copyText, confirmDialog, uid } from
 import { listProviders, saveProvider, deleteProvider, fetchModels, testProvider, invalidate, hasKey, findWorkingModels } from '../providers.js';
 import { TASKS, getRoutes, saveRoutes, resetRoutes, rebuildRoutesFromWorking } from '../routing.js';
 import * as vault from '../vault.js';
+import * as limits from '../limits.js';
 import * as db from '../db.js';
 import * as supa from '../supabase.js';
 import { SCHEMA_SQL } from '../schema.js';
@@ -109,6 +110,8 @@ function providerCard(p, redraw) {
   return h('details.card', { open: !hasKey(p) && p.enabled && p.builtin && ['gemini', 'cerebras', 'groq', 'openrouter'].includes(p.id) ? false : undefined },
     h('summary.row', { style: { cursor: 'pointer', listStyle: 'none' } }, h('strong.grow', p.name), h('span.pill' + (hasKey(p) ? '.ok' : ''), hasKey(p) ? 'key set' : 'no key'), h('span.pill', p.enabled ? 'enabled' : 'off')),
     p.note ? h('p.small.muted', p.note, ' ', p.keyUrl ? h('a', { href: p.keyUrl, target: '_blank', rel: 'noopener' }, 'Get a free key →') : null) : null,
+    (() => { const u = limits.usage(p); return u ? h('p.small.muted', `Limits: ${u.rpm} requests/min, ${u.tpd.toLocaleString()} tokens/day. Used today: ~${u.tokens.toLocaleString()} tokens.`) : null; })(),
+    p.useProxy && !getSettings().corsProxy ? h('p.small', { style: { color: 'var(--err)' } }, 'Needs a CORS proxy URL in Settings → Network before it can answer.') : null,
     h('div.grid2', h('label.f', h('span', 'Name'), name), h('label.f', h('span', 'API key'), key)),
     h('label.f', h('span', `Base URL (${p.kind === 'gemini' ? 'Gemini native API' : 'OpenAI-compatible'})`), base),
     h('label.f', h('span', 'Model IDs (one per line' + (p.id === 'openrouter' ? '; "auto:free" = best free model' : '') + ')'), models),

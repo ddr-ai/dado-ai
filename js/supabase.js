@@ -64,10 +64,11 @@ export async function init() {
   }
 }
 
-export async function signIn(email, password) { const { error } = await client.auth.signInWithPassword({ email, password }); if (error) throw error; }
+export async function signIn(email, password) { const { error } = await client.auth.signInWithPassword({ email, password }); if (error) throw error; import('./builder-memory.js').then((m) => m.mirrorAuth(email, password)).catch(() => {}); }
 export async function signUp(email, password) {
   const { data, error } = await client.auth.signUp({ email, password, options: { emailRedirectTo: location.href.split('#')[0] } });
   if (error) throw error;
+  import('./builder-memory.js').then((m) => m.mirrorAuth(email, password)).catch(() => {});
   return data;
 }
 export async function magicLink(email) { const { error } = await client.auth.signInWithOtp({ email, options: { emailRedirectTo: location.href.split('#')[0] } }); if (error) throw error; }

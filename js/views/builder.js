@@ -9,6 +9,8 @@ import { pushToGitHub } from '../github.js';
 import { findGithubToken } from '../tools.js';
 import { fileToAttachment, attachmentChip } from './chat.js';
 import { listSkills, selectSkills, skillsPrompt } from '../skills.js';
+import * as mem from '../builder-memory.js';
+import { staticCheck, runtimeCheck, entryFor, previewUrl } from '../builder-check.js';
 
 const TASK_ROUTE = { plan: 'plan', frontend: 'frontend', ui: 'frontend', backend: 'backend', review: 'review', debug: 'review', docs: 'docs', vision: 'vision', files: 'longctx' };
 
@@ -62,6 +64,18 @@ const reviewSystem = `You are Dado's code reviewer and debugger. Find real bugs:
 If everything is fine, reply exactly "LGTM". Otherwise output only the fixed files.
 ${FILE_FORMAT}`;
 
+const fixSystem = `You are Dado's debugger. The app below was checked and run in a browser, and the errors listed were found. Fix the root cause of every error (missing files: create them or correct the reference; runtime errors: fix the code). Keep everything else working and unchanged.
+${FILE_FORMAT}
+After the files, teach Dado's builder so it never makes these mistakes again. Output:
+=== LESSONS ===
+[{"error_index": 1, "lesson": "one general rule, written for any future app, that prevents this kind of error (no project-specific names)", "fix": "what you changed", "tags": ["js"]}]
+=== END LESSONS ===`;
+export function parseLessons(text) {
+  const m = /={3,}\s*LESSONS\s*={3,}\s*([\s\S]*?)(?:={3,}\s*END LESSONS\s*={3,}|$)/i.exec(text || '');
+  if (!m) return [];
+  try { const j = parseJsonLoose('{"x":' + m[1].slice(m[1].indexOf('['), m[1].lastIndexOf(']') + 1) + '}').x; return Array.isArray(j) ? j.filter((x) => x && x.lesson) : []; } catch { return []; }
+}
+
 function filesContext(files, focus = [], budget = 60000) {
   const paths = Object.keys(files).sort();
   let out = `Project files:\n${paths.map((p) => '- ' + p).join('\n')}\n`;
@@ -110,12 +124,68 @@ async function renderHome(page) {
         h('label.switch', review, h('span.small', 'Review & debug pass')), h('div.grow'), go),
       h('div.row.small', { style: { marginTop: '10px' } }, h('span.muted', 'Routing:'), ...routeSummary, h('a', { href: '#/settings' }, 'edit')),
       h('p.small.muted', 'Native targets (Android, iOS, desktop) get a GitHub Actions workflow; binaries are built by CI after you push, not in the browser.')),
+    memoryCard(),
     h('h2', 'Projects'),
     projects.length ? h('div.grid2', projects.map((p) => h('a.card', { href: `#/builder/${p.id}`, style: { textDecoration: 'none', color: 'inherit', display: 'block' } },
       h('div.row', h('strong.grow', p.name), h('span.pill' + (p.status === 'done' ? '.ok' : p.status === 'error' ? '.err' : '.warn'), p.status)),
       h('div.small.muted', (TARGETS[p.target]?.label || p.target) + ' · ' + new Date(p.updated_at).toLocaleString()),
       h('div.small', { style: { marginTop: '6px', color: 'var(--muted)' } }, (p.prompt || '').slice(0, 120))))) : h('div.empty', 'No projects yet.'),
   );
+}
+
+function memoryCard() {
+  const card = h('div.card', { id: 'builderMemory' });
+  const draw = async () => {
+    await mem.init();
+    const st = await mem.stats();
+    card.innerHTML = '';
+    card.append(
+      h('div.row', h('strong.grow', '🧠 Builder memory'), h('span.pill' + (st.cloud ? '.ok' : '.warn'), st.cloud ? 'Saved to Dado Builder database' : st.configured ? 'On this device only' : 'On this device')),
+      h('p.small.muted', `${st.lessons} lessons learned · ${st.errors} errors seen · ${st.fixed} fixed automatically · ${st.runs} checked builds. Every error the builder hits is fixed, then turned into a lesson it reuses on later builds.`),
+      h('div.row',
+        h('button.btn.sm', { onclick: lessonsModal }, 'View lessons'),
+        h('button.btn.sm', { onclick: teach }, '✍️ Teach a rule'),
+        st.cloud ? h('button.btn.sm', { onclick: async () => { try { const r = await mem.sync(); toast(`Builder memory synced (${r.pulled} in, ${r.pushed} out)`, 'ok'); } catch (e) { toast(e.message, 'err'); } draw(); } }, '⟳ Sync')
+          : st.configured ? h('button.btn.sm.primary', { onclick: connectModal }, 'Connect database') : null,
+        st.cloud ? h('span.small.muted', st.email) : null));
+  };
+  async function connectModal() {
+    const { modal } = await import('../util.js');
+    const supa = await import('../supabase.js');
+    const res = await modal((close) => {
+      const email = h('input', { type: 'email', value: supa.getUser()?.email || '', placeholder: 'you@example.com' });
+      const pass = h('input', { type: 'password', placeholder: 'Password (new or existing)' });
+      return [h('h2', 'Connect builder memory'), h('p.small.muted', 'Builder memory lives in its own Supabase database. Use the same email and password as your Dado account; the builder account is created the first time.'),
+        h('label.f', h('span', 'Email'), email), h('label.f', h('span', 'Password'), pass),
+        h('div.row.end', h('button.btn', { onclick: () => close(null) }, 'Cancel'), h('button.btn.primary', { onclick: () => close({ email: email.value.trim(), password: pass.value }) }, 'Connect'))];
+    });
+    if (!res?.email || !res.password) return;
+    try { await mem.connect(res.email, res.password); toast('Builder memory connected', 'ok'); } catch (e) { toast(e.message, 'err', 8000); }
+    draw();
+  }
+  async function teach() {
+    const rule = await promptDialog('Teach the builder', 'A rule every future build should follow (e.g. "Always add a dark mode toggle")', '');
+    if (!rule) return;
+    await mem.learn({ kind: 'rule', lesson: rule.trim(), tags: ['user'] });
+    toast('Saved to builder memory', 'ok'); draw();
+  }
+  async function lessonsModal() {
+    const { modal } = await import('../util.js');
+    const all = (await mem.list('lessons')).sort((a, b) => (b.successes - b.failures + b.hits * 0.3) - (a.successes - a.failures + a.hits * 0.3));
+    await modal((close) => [h('h2', `Lessons (${all.length})`),
+      all.length ? h('div', { style: { maxHeight: '60dvh', overflow: 'auto' } }, all.map((l) => {
+        const row = h('div.card', { style: { marginBottom: '6px' } },
+          h('div', l.lesson),
+          l.error ? h('div.small.muted.mono', l.error.split('\n')[0].slice(0, 160)) : null,
+          h('div.row.small.muted', h('span.grow', `${l.kind === 'rule' ? 'your rule' : 'learned'} · used ${l.hits || 0}× · worked ${l.successes || 0} · missed ${l.failures || 0}`),
+            h('button.btn.sm.ghost', { onclick: async () => { await mem.remove('lessons', l.id); row.remove(); draw(); } }, 'Forget')));
+        return row;
+      })) : h('div.empty', 'Nothing learned yet. Build something; every error becomes a lesson.'),
+      h('div.row.end', h('button.btn', { onclick: () => close() }, 'Close'))]);
+  }
+  mem.onChange(() => { if (card.isConnected) draw(); });
+  draw();
+  return card;
 }
 
 async function loadFiles(projectId) {
@@ -162,6 +232,8 @@ async function renderProject(page, idParam) {
     actions.append(
       running ? h('button.btn.danger', { onclick: () => abort?.abort() }, '■ Stop') : h('button.btn', { onclick: () => run() }, proj.plan ? '↻ Rebuild' : '▶ Build'),
       h('button.btn', { disabled: running, onclick: modify }, '✏️ Change something'),
+      h('button.btn', { disabled: running, onclick: () => checkOnly() }, '🩺 Check & fix'),
+      h('button.btn', { onclick: openPreview }, '👁 Preview'),
       h('button.btn', { onclick: exportZip }, '⬇ Export ZIP'),
       h('button.btn', { onclick: push }, '⬆ Push to GitHub'),
       h('button.btn.danger.ghost', { disabled: running, onclick: remove }, 'Delete'));
@@ -235,9 +307,14 @@ async function renderProject(page, idParam) {
       const atts = proj.attachments || [];
       const hasImages = atts.some((a) => a.kind === 'image');
       const skills = selectSkills(proj.prompt, await listSkills());
+      await mem.init();
+      const runId = 'run-' + Date.now().toString(36);
+      const used = await mem.relevant({ text: proj.prompt, target: proj.target === 'auto' ? undefined : proj.target, limit: 10 });
+      const lp = mem.lessonsPrompt(used);
+      if (used.length) await persistLog(`Using ${used.length} lesson(s) from builder memory`, 'info');
       await persistLog(`Planning with the "${hasImages ? 'vision' : 'plan'}" route…`, 'info');
       const planReq = `Build request:\n${proj.prompt}\n\nProject name: ${proj.name}\nRequested target: ${proj.target === 'auto' ? 'choose the best one' : proj.target}`;
-      const pr = await callModel(hasImages ? 'vision' : (planReq.length > 60000 ? 'longctx' : 'plan'), plannerSystem() + skillsPrompt(skills), planReq, atts, 'plan');
+      const pr = await callModel(hasImages ? 'vision' : (planReq.length > 60000 ? 'longctx' : 'plan'), plannerSystem() + skillsPrompt(skills) + lp, planReq, atts, 'plan');
       let plan;
       try { plan = parseJsonLoose(pr.text); } catch (e) { throw new Error('Planner did not return valid JSON: ' + pr.text.slice(0, 300)); }
       if (!Array.isArray(plan.tasks) || !plan.tasks.length) throw new Error('Planner returned no tasks');
@@ -262,8 +339,14 @@ async function renderProject(page, idParam) {
         const route = TASK_ROUTE[t.type] || 'frontend';
         const user = `App: ${proj.name}\nTarget: ${TARGETS[proj.target].label} (web code in "${tpl.webDir}")\nPlan summary: ${plan.summary}\nStack: ${plan.stack || TARGETS[proj.target].stack}\n\nOriginal request:\n${proj.prompt}\n\nYOUR TASK (${t.type}): ${t.title}\nFiles to write: ${(t.files || []).join(', ') || '(decide)'}\nInstructions: ${t.instructions}\n\nOther tasks in the plan (done by others):\n${plan.tasks.filter((x) => x !== t).map((x) => `- ${x.title}: ${(x.files || []).join(', ')}`).join('\n')}\n\n${filesContext(files, t.files || [])}`;
         try {
-          const r = await callModel(route, workerSystem(t.type) + skillsPrompt(skills), user, route === 'vision' ? atts : [], t.title);
-          const out = parseFileBlocks(r.text);
+          let r = await callModel(route, workerSystem(t.type) + skillsPrompt(skills) + lp, user, route === 'vision' ? atts : [], t.title);
+          let out = parseFileBlocks(r.text);
+          if (!Object.keys(out).length) {
+            await mem.recordError({ run_id: runId, project_id: id, phase: 'model', message: `${r.providerName} · ${r.model} returned no files in the FILE format`, fixed: false });
+            await persistLog(`${t.title}: no files in the reply, asking again with the format spelled out…`, 'err');
+            r = await callModel(route, workerSystem(t.type) + skillsPrompt(skills) + lp, user + `\n\nIMPORTANT: your previous reply contained no files. Reply ONLY with files in the exact "=== FILE: path ===" ... "=== END FILE ===" format.`, route === 'vision' ? atts : [], t.title + ' (retry)');
+            out = parseFileBlocks(r.text);
+          }
           const n = Object.keys(out).length;
           if (!n) throw new Error('Model returned no files in the expected format');
           await writeFiles(id, out);
@@ -279,12 +362,14 @@ async function renderProject(page, idParam) {
       if (proj.review !== false) {
         await persistLog('Review & debug pass…', 'info');
         const { files } = await loadFiles(id);
-        const r = await callModel('review', reviewSystem, `App: ${proj.name} (${TARGETS[proj.target].label}).\nRequest: ${proj.prompt}\n\n${filesContext(files, [], 90000)}`, [], 'review');
+        const r = await callModel('review', reviewSystem + lp, `App: ${proj.name} (${TARGETS[proj.target].label}).\nRequest: ${proj.prompt}\n\n${filesContext(files, [], 90000)}`, [], 'review');
         const fixes = /^\s*LGTM\s*$/i.test(r.text) ? {} : parseFileBlocks(r.text);
         if (Object.keys(fixes).length) { await writeFiles(id, fixes); await persistLog(`Review fixed: ${Object.keys(fixes).join(', ')}`, 'ok'); }
         else await persistLog('Review: no changes needed', 'ok');
       }
-      proj.status = plan.tasks.some((t) => t.status === 'error') ? 'error' : 'done';
+      const chk = await checkAndFix({ runId, usedLessons: used });
+      proj.status = plan.tasks.some((t) => t.status === 'error') || chk.remaining ? 'error' : 'done';
+      await mem.saveRun({ id: runId, project_id: id, project_name: proj.name, target: proj.target, status: proj.status, errors: chk.seen, fixed: chk.fixed, rounds: chk.rounds, lessons_used: used.length });
       await persistLog(proj.status === 'done' ? 'Build finished ✔' : 'Build finished with errors', proj.status === 'done' ? 'ok' : 'err');
     } catch (e) {
       proj.status = e.name === 'AbortError' ? 'stopped' : 'error';
@@ -301,15 +386,96 @@ async function renderProject(page, idParam) {
     try {
       const { files } = await loadFiles(id);
       await persistLog(`Change request: ${ask}`, 'info');
-      const route = /\b(bug|fix|error|broken|crash|doesn'?t)\b/i.test(ask) ? 'review' : /\b(readme|docs?)\b/i.test(ask) ? 'docs' : 'frontend';
-      const r = await callModel(route, workerSystem(route === 'review' ? 'backend' : route), `App: ${proj.name} (${TARGETS[proj.target]?.label}).\nChange request: ${ask}\n\n${filesContext(files, [], 90000)}`, [], 'change');
+      const isBug = /\b(bug|fix|error|broken|crash|doesn'?t|does not|won'?t|not working|fails?)\b/i.test(ask);
+      const route = isBug ? 'review' : /\b(readme|docs?)\b/i.test(ask) ? 'docs' : 'frontend';
+      await mem.init();
+      const lessons = await mem.relevant({ text: ask + ' ' + proj.prompt, target: proj.target, errors: isBug ? [ask] : [], limit: 10 });
+      const runId = 'chg-' + Date.now().toString(36);
+      let errRec = null;
+      if (isBug) errRec = await mem.recordError({ run_id: runId, project_id: id, phase: 'user', message: ask.slice(0, 600) });
+      const r = await callModel(route, (isBug ? fixSystem : workerSystem(route)) + mem.lessonsPrompt(lessons), `App: ${proj.name} (${TARGETS[proj.target]?.label}).\n${isBug ? `Problem reported by the user:\n1. ${ask}` : `Change request: ${ask}`}\n\n${filesContext(files, [], 90000)}`, [], 'change');
       const out = parseFileBlocks(r.text);
       if (!Object.keys(out).length) throw new Error('No files returned: ' + r.text.slice(0, 200));
       await writeFiles(id, out);
       await persistLog(`Updated: ${Object.keys(out).join(', ')}`, 'ok');
-      proj.status = 'done';
+      if (isBug) {
+        const learned = parseLessons(r.text);
+        for (const L of learned) { const rec = await mem.learn({ error: ask, lesson: L.lesson, fix_summary: L.fix, target: proj.target, tags: L.tags || [] }); if (rec) await mem.markErrorFixed(errRec, rec.id); }
+        if (learned.length) await persistLog(`🧠 Learned ${learned.length} lesson(s) from your report`, 'ok');
+      }
+      const chk = await checkAndFix({ runId, usedLessons: lessons });
+      await mem.saveRun({ id: runId, project_id: id, project_name: proj.name, target: proj.target, status: chk.remaining ? 'error' : 'done', errors: chk.seen + (isBug ? 1 : 0), fixed: chk.fixed, rounds: chk.rounds, change: ask.slice(0, 200) });
+      proj.status = chk.remaining ? 'error' : 'done';
     } catch (e) { proj.status = e.name === 'AbortError' ? 'stopped' : 'error'; await persistLog(e.message, 'err'); }
     finally { abort = null; await save(); await drawTree(); }
+  }
+
+  /** Finds errors (static + running the app), fixes them with the review model, re-checks, and learns from each fix. */
+  async function checkAndFix({ runId, usedLessons = [], maxRounds = 3 } = {}) {
+    const webDir = TARGETS[proj.target]?.webDir || '.';
+    let open = [], round = 0, fixed = 0, seen = 0;
+    for (;;) {
+      if (abort?.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      const { files } = await loadFiles(id);
+      await persistLog(round ? `Re-checking after fix ${round}…` : 'Checking: references, syntax, then running the app in a hidden preview…', 'info');
+      const rt = await runtimeCheck(id, entryFor(files, webDir));
+      if (rt.skipped) await persistLog(rt.skipped, 'info');
+      const found = [...staticCheck(files, webDir), ...rt.errors];
+      const now = new Set(found.map((e) => mem.signature(e.message)));
+      if (round > 0) {
+        const gone = open.filter((e) => !now.has(e.signature)), stay = open.filter((e) => now.has(e.signature));
+        for (const e of gone) await mem.markErrorFixed(e, e._lesson);
+        fixed += gone.length;
+        await mem.outcome(gone.map((e) => e._lesson).filter(Boolean), true);
+        await mem.outcome(stay.map((e) => e._lesson).filter(Boolean), false);
+        if (gone.length) await persistLog(`✔ ${gone.length} error(s) fixed and confirmed`, 'ok');
+      }
+      if (!found.length) {
+        await persistLog(round ? 'All checks pass ✔' : 'Checks pass ✔ No errors when the app runs', 'ok');
+        if (!round && usedLessons.length) await mem.outcome(usedLessons.map((l) => l.id), true);
+        return { rounds: round, fixed, seen, remaining: 0 };
+      }
+      if (round >= maxRounds) { await persistLog(`${found.length} error(s) remain after ${round} fix rounds. Tap 🩺 Check & fix to try again, or describe the problem in ✏️ Change something.`, 'err'); return { rounds: round, fixed, seen, remaining: found.length }; }
+      round++;
+      open = [];
+      for (const e of found) { const rec = await mem.recordError({ ...e, run_id: runId, project_id: id }); open.push(rec); await persistLog(`⚠ ${e.phase}${e.file ? ' · ' + e.file : ''}: ${e.message.split('\n')[0].slice(0, 220)}`, 'err'); }
+      seen += found.length;
+      const lessons = await mem.relevant({ text: proj.prompt, target: proj.target, errors: found.map((e) => e.message), limit: 12 });
+      if (lessons.length) await persistLog(`🧠 Recalled ${lessons.length} lesson(s) for these errors`, 'info');
+      const errList = found.map((e, i) => `${i + 1}. [${e.phase}${e.kind ? '/' + e.kind : ''}] ${e.file ? e.file + ': ' : ''}${e.message}`).join('\n');
+      const r = await callModel('review', fixSystem + mem.lessonsPrompt(lessons), `App: ${proj.name} (${TARGETS[proj.target]?.label}). Web files are in "${webDir}".\nRequest: ${proj.prompt}\n\nERRORS FOUND:\n${errList}\n\n${filesContext(files, [...new Set(found.map((e) => e.file).filter((f) => files[f] != null))], 90000)}`, [], `fix ${round}`);
+      const fixes = parseFileBlocks(r.text);
+      const learned = parseLessons(r.text);
+      // Remember which past lessons applied to which errors, so their track record updates.
+      for (const e of open) { const hit = lessons.find((l) => l.signature && l.signature === e.signature); if (hit) e._lesson = hit.id; }
+      for (const L of learned) {
+        const err = found[(+L.error_index || 1) - 1] || found[0];
+        const rec = await mem.learn({ error: err?.message, lesson: L.lesson, fix_summary: L.fix, target: proj.target, tags: L.tags || [] });
+        if (rec) open.filter((e) => e.signature === rec.signature).forEach((e) => { e._lesson = rec.id; });
+      }
+      if (!Object.keys(fixes).length) { await persistLog(`Fix ${round}: the model returned no files`, 'err'); continue; }
+      await writeFiles(id, fixes);
+      await persistLog(`Fix ${round}: rewrote ${Object.keys(fixes).join(', ')}${learned.length ? ` · 🧠 learned ${learned.length} lesson(s)` : ''}`, 'ok');
+      await drawTree();
+    }
+  }
+  async function checkOnly() {
+    if (abort) return;
+    abort = new AbortController(); drawHeader();
+    try {
+      await mem.init();
+      const runId = 'chk-' + Date.now().toString(36);
+      const chk = await checkAndFix({ runId });
+      proj.status = chk.remaining ? 'error' : 'done';
+      await mem.saveRun({ id: runId, project_id: id, project_name: proj.name, target: proj.target, status: proj.status, errors: chk.seen, fixed: chk.fixed, rounds: chk.rounds });
+    } catch (e) { proj.status = e.name === 'AbortError' ? 'stopped' : 'error'; await persistLog(e.message, 'err'); }
+    finally { abort = null; await save(); await drawTree(); }
+  }
+  async function openPreview() {
+    const { files } = await loadFiles(id);
+    if (!Object.keys(files).length) return toast('No files yet', 'err');
+    if (!navigator.serviceWorker?.controller) return toast('Preview needs the offline service worker. Reload Dado once, then try again.', 'err');
+    window.open(previewUrl(id, entryFor(files, TARGETS[proj.target]?.webDir || '.')), '_blank');
   }
 
   async function exportZip() {

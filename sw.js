@@ -1,11 +1,12 @@
 // Dado service worker: offline app shell; CDN modules cached; every API call network-only.
-const VERSION = 'dado-v12';
+const VERSION = 'dado-v13';
 const SHELL = [
   './', './index.html', './oauth-callback.html', './manifest.webmanifest', './css/app.css',
   './icons/icon-192.png', './icons/icon-512.png', './icons/maskable-512.png', './icons/apple-touch-icon.png', './icons/menu-logo.png',
   './js/app.js', './js/util.js', './js/db.js', './js/vault.js', './js/markdown.js', './js/providers.js', './js/limits.js', './js/catalog.js', './js/builtins.js',
   './js/routing.js', './js/tools.js', './js/mcp.js', './js/oauth.js', './js/skills.js', './js/templates.js',
   './js/github.js', './js/supabase.js', './js/schema.js', './js/zip.js',
+  './js/builder-memory.js', './js/builder-check.js',
   './js/views/chat.js', './js/views/builder.js', './js/views/connectors.js', './js/views/skills.js', './js/views/settings.js',
 ];
 // Library CDNs whose immutable, versioned files are safe to cache for offline use.
@@ -29,6 +30,7 @@ self.addEventListener('fetch', (e) => {
   if (req.method !== 'GET') return; // POST/PUT etc. (all LLM/API traffic) -> network only
   const url = new URL(req.url);
   const sameOrigin = url.origin === self.location.origin;
+  if (sameOrigin && url.pathname.includes('/__preview/')) { e.respondWith(previewResponse(url)); return; }
   if (sameOrigin) {
     // Network-first so every update shows up on the next load; the cache is only the offline fallback.
     if (url.pathname.endsWith('/version.json')) { e.respondWith(fetch(req, { cache: 'no-store' }).catch(() => Response.error())); return; }
@@ -60,3 +62,35 @@ self.addEventListener('fetch', (e) => {
   }
   // Any other cross-origin GET (model lists, MCP SSE streams, REST APIs, GitHub, Supabase): network only.
 });
+
+// ---------- Builder preview: serves a project's files straight from IndexedDB ----------
+const MIME = { html: 'text/html', htm: 'text/html', js: 'text/javascript', mjs: 'text/javascript', css: 'text/css', json: 'application/json', webmanifest: 'application/manifest+json', svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', ico: 'image/x-icon', txt: 'text/plain', md: 'text/plain', wasm: 'application/wasm' };
+const CATCHER = `<script>(function(){var P=parent!==window?parent:(opener||null);var base=location.pathname.replace(/[^/]*$/,'');function s(t,m,f){try{P&&P.postMessage({__dadoPreview:1,type:t,message:String(m==null?'':m).slice(0,600),file:String(f||'').replace(location.origin,'')},'*')}catch(e){}}
+addEventListener('error',function(e){var t=e.target;if(t&&t!==window&&(t.src||t.href)){s('resource','Failed to load '+(t.src||t.href).replace(location.origin,''),t.src||t.href)}else{s('error',(e.error&&e.error.stack)||e.message||'Script error',(e.filename||'')+(e.lineno?':'+e.lineno+':'+e.colno:''))}},true);
+addEventListener('unhandledrejection',function(e){var r=e.reason;s('rejection',r&&(r.stack||r.message)||r)});
+var ce=console.error;console.error=function(){s('console',[].map.call(arguments,function(a){return a&&a.stack||String(a)}).join(' '));return ce.apply(console,arguments)};
+addEventListener('load',function(){setTimeout(function(){var b=document.body,n=0;if(b)for(var i=0;i<b.children.length;i++){var c=b.children[i];if(c.tagName!=='SCRIPT'&&c.tagName!=='NOSCRIPT')n++}s('loaded',JSON.stringify({elements:n,text:b?b.innerText.trim().length:0,title:document.title}))},400)})})();<\/script>`;
+function idbGet(id) {
+  return new Promise((resolve) => {
+    const r = indexedDB.open('dado');
+    r.onerror = () => resolve(null);
+    r.onsuccess = () => {
+      try { const g = r.result.transaction('project_files', 'readonly').objectStore('project_files').get(id); g.onsuccess = () => resolve(g.result || null); g.onerror = () => resolve(null); }
+      catch { resolve(null); }
+    };
+  });
+}
+async function previewResponse(url) {
+  const rest = decodeURIComponent(url.pathname.split('/__preview/')[1] || '');
+  const i = rest.indexOf('/');
+  const projectId = rest.slice(0, i), path = rest.slice(i + 1).replace(/\/$/, '/index.html') || 'index.html';
+  const headers = { 'Cache-Control': 'no-store', 'X-Dado-Preview': '1' };
+  let rec = await idbGet(`${projectId}:${path}`);
+  if (!rec && !/\.[a-z0-9]+$/i.test(path)) rec = await idbGet(`${projectId}:${path}/index.html`);
+  if (!rec || typeof rec.content !== 'string') return new Response(`Not found in project: ${path}`, { status: 404, headers: { ...headers, 'Content-Type': 'text/plain' } });
+  const ext = (rec.path || path).split('.').pop().toLowerCase();
+  let body = rec.content;
+  if (ext === 'html' || ext === 'htm') body = /<head[^>]*>/i.test(body) ? body.replace(/<head[^>]*>/i, (m) => m + CATCHER) : CATCHER + body;
+  if (/^data:/.test(body) && MIME[ext] && !/text|json|javascript|svg/.test(MIME[ext])) { const b = await (await fetch(body)).blob(); return new Response(b, { headers: { ...headers, 'Content-Type': MIME[ext] } }); }
+  return new Response(body, { headers: { ...headers, 'Content-Type': (MIME[ext] || 'text/plain') + '; charset=utf-8' } });
+}

@@ -15,8 +15,8 @@ PLAN = {
     ],
 }
 FILES = {
-    "Counter UI": "=== FILE: index.html ===\n<!doctype html><html><head><link rel=\"stylesheet\" href=\"./styles.css\"></head><body><h1 id=\"count\">0</h1><button id=\"inc\">+1</button><script type=\"module\" src=\"./app.js\"></script></body></html>\n=== END FILE ===\n=== FILE: styles.css ===\nbody{font-family:sans-serif}\n=== END FILE ===\n",
-    "Counter logic": "=== FILE: app.js ===\nconst el=document.getElementById('count');let n=+localStorage.n||0;el.textContent=n;document.getElementById('inc').onclick=()=>{el.textContent=localStorage.n=++n;};\n=== END FILE ===\n",
+    "Counter UI": "=== FILE: index.html ===\n<!doctype html><html><head><link rel=\"stylesheet\" href=\"./styles.css\"></head><body><h1 id=\"count\">0</h1><button id=\"inc\">+1</button><script src=\"./helpers.js\"></script><script type=\"module\" src=\"./app.js\"></script></body></html>\n=== END FILE ===\n=== FILE: styles.css ===\nbody{font-family:sans-serif}\n=== END FILE ===\n",
+    "Counter logic": "=== FILE: app.js ===\nconst el=document.getElementById('count');let n=+localStorage.n||0;el.textContent=formatCount(n);document.getElementById('inc').onclick=()=>{el.textContent=localStorage.n=++n;};\n=== END FILE ===\n",
     "README": "=== FILE: README.md ===\n# Mock Counter\n\nA counter.\n```js\nconsole.log('fenced code inside a file is fine')\n```\n=== END FILE ===\n",
 }
 
@@ -91,6 +91,9 @@ class H(BaseHTTPRequestHandler):
             last = msgs[-1]
             if "lead architect" in system:
                 return self.stream(self.text_chunks(json.dumps(PLAN), model))
+            if "Dado's debugger" in system:
+                fix = "=== FILE: helpers.js ===\nwindow.formatCount = (n) => String(n);\n=== END FILE ===\nFixed.\n=== LESSONS ===\n[{\"error_index\": 1, \"lesson\": \"Every script tag must point to a file the plan creates; define shared helpers before modules use them.\", \"fix\": \"added helpers.js\", \"tags\": [\"html\"]}]\n=== END LESSONS ===\n"
+                return self.stream(self.text_chunks(fix, model))
             if "code reviewer" in system:
                 return self.stream(self.text_chunks("LGTM", model))
             if "YOUR TASK" in str(last.get("content")):

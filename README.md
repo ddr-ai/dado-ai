@@ -150,3 +150,10 @@ Connectors → **Sign in to connect** lists official app servers (Zapier, Notion
 ### More connectors (Dec 30, 2026)
 - **Built into Dado** (no account): Developer tools (npm, PyPI, crates, GitHub, Stack Overflow, MDN, sandboxed JavaScript, HTTP, hashing), Web browser (search, open page, links, find in page, media, Wayback), Markets & money (stocks, crypto, currency, Treasury rates, loan and growth math), Free movies & TV (Internet Archive classics and public-domain films with direct files, where to watch newer titles free on Tubi, Pluto TV, Plex, Roku, Kanopy, Hoopla), Video link & file saver (direct MP4/WebM/MOV/HLS URLs from a page, full-file save to the device; DRM and sites whose terms forbid downloads are refused).
 - **Sign in**: 50+ official app servers grouped as Developer, Browser & web, Finance, Movies & video, Productivity. **API key** entries (Firecrawl, Alpha Vantage) ask for the key once.
+
+### Builder: self-fixing, with its own memory (Dec 30, 2026)
+- After every build, change, or tap on **🩺 Check & fix**, the builder checks references, JSON and syntax, then runs the app in a hidden preview (served from IndexedDB by the service worker at `__preview/<project>/…`) and catches runtime errors, failed loads and blank pages.
+- Errors go to the review model with the relevant past lessons. It rewrites the files, re-checks (up to 3 rounds), and writes a general lesson for each error. A lesson's track record (worked / missed) decides how often it's reused.
+- Every future plan, task, review and fix gets the most relevant lessons in its prompt. You can add your own rules with **✍️ Teach a rule**.
+- **Builder memory** has its own local database (`dado-builder`) and its own Supabase project, **dado-builder** (`gnxtrdsyrmbpdbebtkzz`, schema in `supabase/builder-schema.sql`). It isn't mixed with Dado's chat data. Signing in to Dado's Supabase also signs in to the builder database with the same email and password, or tap **Connect database** on the Builder page.
+- **👁 Preview** opens the generated app in a new tab.

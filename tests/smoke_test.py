@@ -28,7 +28,7 @@ def main():
             ctx.add_init_script("try { if (!localStorage.getItem('dado.supabase')) localStorage.setItem('dado.supabase', 'off'); } catch {}")  # local-only for tests
             page = ctx.new_page()
             page.on("console", lambda m: errors.append(f"console.{m.type}: {m.text}") if m.type == "error" else None)
-            page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
+            page.on("pageerror", lambda e: None if "formatCount" in str(e) else errors.append(f"pageerror: {e}"))  # the mock build has a deliberate bug the builder must fix
             page.goto(base, wait_until="networkidle")
             if os.environ.get("HIDE_TOASTS"): page.add_style_tag(content=".toasts{display:none!important}")
             ok("app loads with title Dado", "Dado" in page.title(), page.title())
@@ -154,8 +154,15 @@ def main():
             page.wait_for_selector(".pill.ok:has-text('done')", timeout=40000)
             files = page.locator(".tree .node[data-path]").count()
             ok("builder plans, routes tasks and writes files", files >= 8, f"{files} files")
+            logtxt = page.locator(".log").inner_text()
+            print("BUILD LOG:\n" + logtxt[-2500:])
+            ok("builder finds errors, fixes them and confirms the fix", "Missing file" in logtxt and "fixed and confirmed" in logtxt and page.locator(".tree .node[data-path='helpers.js']").count() == 1)
+            ok("builder learns a lesson and stores it in its own database", "learned 1 lesson" in logtxt and page.evaluate("async () => (await (await import('./js/builder-memory.js')).list('lessons')).length") >= 1)
             with page.expect_download() as dl:
                 page.click("button:has-text('Export ZIP')")
+            page.goto(base + "#/builder"); page.wait_for_selector("#builderMemory:has-text('1 lessons learned')", timeout=5000)
+            ok("builder memory card shows lessons", True)
+            page.goto(base + "#/builder")
             data = open(dl.value.path(), "rb").read()
             z = zipfile.ZipFile(io.BytesIO(data))
             names = z.namelist()

@@ -3,9 +3,9 @@ import * as db from '../db.js';
 import { h, toast, copyText, promptDialog, slug, confirmDialog } from '../util.js';
 import { renderMarkdown } from '../markdown.js';
 import { routedChat, getRoutes } from '../routing.js';
-import { TARGETS, starter } from '../templates.js';
+import { TARGETS, starter, ensureNativeBuild, isMobileTarget, mobilePlatforms } from '../templates.js';
 import { makeZip, downloadBlob } from '../zip.js';
-import { pushToGitHub } from '../github.js';
+import { pushProject, watchNativeBuild, dispatchWorkflow } from '../github.js';
 import { findGithubToken } from '../tools.js';
 import { fileToAttachment, attachmentChip } from './chat.js';
 import { listSkills, selectSkills, skillsPrompt } from '../skills.js';
@@ -245,7 +245,8 @@ async function renderProject(page, idParam) {
   const tree = h('div.tree');
   const viewer = h('div.fileview');
   const actions = h('div.row');
-  page.append(h('div.row', h('a.btn.sm', { href: '#/builder' }, '← Projects')), header, h('p.sub', proj.prompt), actions,
+  const ciCard = h('div.card', { id: 'appBuild', style: { display: 'none' } });
+  page.append(h('div.row', h('a.btn.sm', { href: '#/builder' }, '← Projects')), header, h('p.sub', proj.prompt), actions, ciCard,
     h('h2', 'Tasks'), taskList, h('details', { open: true }, h('summary.muted', 'Build log'), logEl),
     h('h2', 'Files'), h('div.builder-grid', tree, viewer));
 
@@ -266,6 +267,7 @@ async function renderProject(page, idParam) {
       h('button.btn', { disabled: running, onclick: () => checkOnly() }, '🩺 Check & fix'),
       h('button.btn', { onclick: openPreview }, '👁 Preview'),
       h('button.btn', { onclick: exportZip }, '⬇ Export ZIP'),
+      isMobileTarget(proj.target) ? h('button.btn', { id: 'shipApp', disabled: running || watching, onclick: () => shipApp() }, '📦 Build ' + mobilePlatforms(proj.target).map((x) => x === 'ios' ? 'IPA' : 'APK').join(' + ')) : null,
       h('button.btn', { onclick: push }, '⬆ Push to GitHub'),
       h('button.btn.danger.ghost', { disabled: running, onclick: remove }, 'Delete'));
   }
@@ -399,6 +401,7 @@ async function renderProject(page, idParam) {
         else await persistLog('Review: no changes needed', 'ok');
       }
       const chk = await checkAndFix({ runId, usedLessons: used });
+      await ensureCi();
       proj.status = plan.tasks.some((t) => t.status === 'error') || chk.remaining ? 'error' : 'done';
       await mem.saveRun({ id: runId, project_id: id, project_name: proj.name, target: proj.target, status: proj.status, errors: chk.seen, fixed: chk.fixed, rounds: chk.rounds, lessons_used: used.length });
       await persistLog(proj.status === 'done' ? 'Build finished ✔' : 'Build finished with errors', proj.status === 'done' ? 'ok' : 'err');
@@ -408,6 +411,7 @@ async function renderProject(page, idParam) {
     } finally {
       abort = null; await save(); await drawTree();
     }
+    if (proj.status === 'done' && isMobileTarget(proj.target)) shipApp({ auto: true });
   }
 
   async function modify() {
@@ -435,10 +439,88 @@ async function renderProject(page, idParam) {
         if (learned.length) await persistLog(`🧠 Learned ${learned.length} lesson(s) from your report`, 'ok');
       }
       const chk = await checkAndFix({ runId, usedLessons: lessons });
+      await ensureCi();
       await mem.saveRun({ id: runId, project_id: id, project_name: proj.name, target: proj.target, status: chk.remaining ? 'error' : 'done', errors: chk.seen + (isBug ? 1 : 0), fixed: chk.fixed, rounds: chk.rounds, change: ask.slice(0, 200) });
       proj.status = chk.remaining ? 'error' : 'done';
     } catch (e) { proj.status = e.name === 'AbortError' ? 'stopped' : 'error'; await persistLog(e.message, 'err'); }
     finally { abort = null; await save(); await drawTree(); }
+    if (proj.status === 'done' && isMobileTarget(proj.target)) shipApp({ auto: true });
+  }
+
+  /** iOS/Android projects always carry the workflow that builds an installable APK / IPA. */
+  async function ensureCi() {
+    if (!isMobileTarget(proj.target)) return {};
+    const { files } = await loadFiles(id);
+    const patch = ensureNativeBuild(proj.target, proj.name, files);
+    if (Object.keys(patch).length) { await writeFiles(id, patch); await persistLog(`App build workflow ready (${Object.keys(patch).join(', ')})`, 'ok'); await drawTree(); }
+    return patch;
+  }
+
+  let watching = false;
+  /** Pushes the project and runs GitHub Actions to produce the APK / IPA, then shows the downloads. */
+  async function shipApp({ auto = false, pushed = null, token = null } = {}) {
+    if (watching) return;
+    token = token || await findGithubToken();
+    if (!token) {
+      proj.ci = { status: 'needs_github' }; await save(); drawCi();
+      await persistLog('To get the installable app, connect GitHub (Builder → GitHub access). Then tap 📦 Build.', 'err'); await save();
+      return;
+    }
+    watching = true; drawHeader();
+    const ctl = new AbortController();
+    try {
+      let p = pushed;
+      const since = pushed?.since || Date.now();
+      if (!p) {
+        await ensureCi();
+        const { files } = await loadFiles(id);
+        await persistLog(`${auto ? 'Building the app on GitHub Actions' : 'Pushing'} → ${proj.repo || slug(proj.name)}…`, 'info');
+        p = await pushProject({ token, repo: proj.repo || slug(proj.name), files, isPrivate: proj.repoPrivate !== false, message: `Dado: ${proj.name}`, onProgress: (m) => log(m) });
+        proj.repo = `${p.owner}/${p.name}`; proj.repoUrl = p.url;
+        await persistLog(`Pushed: ${p.url}`, 'ok');
+      }
+      if (!p.changed && !pushed?.sha) { await dispatchWorkflow({ token, owner: p.owner, name: p.name, branch: p.branch }); await persistLog('No file changes, so I started the build by hand', 'info'); }
+      proj.ci = { status: 'queued', sha: p.changed ? p.sha : null, since, repo: proj.repo, repoUrl: p.url }; await save(); drawCi();
+      const res = await watchNativeBuild({ token, owner: p.owner, name: p.name, sha: p.changed ? p.sha : null, since, signal: ctl.signal,
+        onProgress: (m) => log(m), onUpdate: (u) => { proj.ci = { ...proj.ci, ...u }; drawCi(); } });
+      proj.ci = { ...proj.ci, ...res };
+      if (res.conclusion === 'success' && res.assets.length) {
+        await persistLog(`📦 App ready: ${res.assets.map((a) => a.name).join(', ')}`, 'ok');
+        toast('Your app is built. Download it from the App build card.', 'ok', 8000);
+      } else {
+        await persistLog(`App build ${res.conclusion || 'ended'}${res.assets.length ? ' (some files are ready)' : ''}. Open the run for details.`, 'err');
+        await mem.recordError({ run_id: 'ci-' + res.runId, project_id: id, phase: 'ci', message: `GitHub Actions build ${res.conclusion} for ${proj.target}: ${(proj.ci.jobs || []).filter((j) => j.conclusion && j.conclusion !== 'success').map((j) => j.name + ' ' + j.conclusion).join(', ')}`, fixed: false }).catch(() => {});
+      }
+    } catch (e) {
+      if (e.name !== 'AbortError') { proj.ci = { ...(proj.ci || {}), status: 'error', error: e.message }; await persistLog('App build: ' + e.message, 'err'); toast(e.message, 'err', 8000); }
+    } finally { watching = false; await save(); drawCi(); }
+  }
+
+  function drawCi() {
+    const ci = proj.ci;
+    if (!isMobileTarget(proj.target) || !ci) { ciCard.style.display = 'none'; return; }
+    ciCard.style.display = '';
+    ciCard.innerHTML = '';
+    const done = ci.status === 'completed';
+    const pill = ci.status === 'needs_github' ? ['warn', 'Needs GitHub'] : ci.status === 'error' ? ['err', 'Error'] : done ? (ci.conclusion === 'success' ? ['ok', 'Ready'] : ['err', ci.conclusion || 'failed']) : ['warn', ci.status === 'in_progress' ? 'Building…' : 'Queued…'];
+    const a = (href, text) => h('a.btn.sm', { href, target: '_blank', rel: 'noopener' }, text);
+    ciCard.append(h('div.row', h('strong.grow', '📦 App build'), h('span.pill.' + pill[0], pill[1])));
+    if (ci.status === 'needs_github') ciCard.append(h('p.small.muted', 'Connect GitHub in Builder → GitHub access, then tap 📦 Build. GitHub Actions builds the APK / IPA for free.'));
+    if (ci.error) ciCard.append(h('p.small', ci.error));
+    if (ci.jobs?.length) ciCard.append(h('div.small.muted', ci.jobs.map((j) => `${j.name}: ${j.conclusion || j.status}`).join(' · ')));
+    if (!done && ci.status !== 'needs_github' && ci.status !== 'error') ciCard.append(h('p.small.muted', 'Android takes about 5 minutes, iOS about 10. You can leave this page; come back to see the downloads.'));
+    const links = h('div.row');
+    for (const f of ci.assets || []) links.append(a(f.url, (/\.ipa$/i.test(f.name) ? ' iOS ' : ' Android ') + '⬇ ' + f.name));
+    if (ci.releaseUrl) links.append(a(ci.releaseUrl, 'Release'));
+    if (ci.runUrl) links.append(a(ci.runUrl, 'Run on GitHub'));
+    if (links.childNodes.length) ciCard.append(links);
+    if (done && (ci.assets || []).length) {
+      const tips = [];
+      if (ci.assets.some((f) => /\.apk$/i.test(f.name))) tips.push('Android: open the APK link on the phone and allow installing from this source.');
+      if (ci.assets.some((f) => /\.ipa$/i.test(f.name))) tips.push('iPhone: the IPA is unsigned. Install it with AltStore or SideStore (free Apple ID; re-sign every 7 days), or sign it with a paid developer account.');
+      if (proj.repoPrivate !== false) tips.push('The repo is private, so be signed in to GitHub in your browser to download.');
+      ciCard.append(h('p.small.muted', tips.join(' ')));
+    }
   }
 
   /** Finds errors (static + running the app), fixes them with the review model, re-checks, and learns from each fix. */
@@ -538,10 +620,14 @@ async function renderProject(page, idParam) {
     if (!res || !res.repo) return;
     try {
       await persistLog(`Pushing to GitHub ${res.repo}…`, 'info');
-      const url = await pushToGitHub({ token: res.token, repo: res.repo, files, isPrivate: res.isPrivate, message: `Dado: ${proj.name}`, onProgress: (m) => log(m) });
-      proj.repo = res.repo; proj.repoUrl = url;
+      if (isMobileTarget(proj.target)) { await ensureCi(); Object.assign(files, (await loadFiles(id)).files); }
+      const since = Date.now();
+      const pushed = await pushProject({ token: res.token, repo: res.repo, files, isPrivate: res.isPrivate, message: `Dado: ${proj.name}`, onProgress: (m) => log(m) });
+      const url = pushed.url;
+      proj.repo = `${pushed.owner}/${pushed.name}`; proj.repoUrl = url; proj.repoPrivate = res.isPrivate;
       await persistLog(`Pushed: ${url}`, 'ok'); await save();
       toast('Pushed to ' + url, 'ok', 8000);
+      if (isMobileTarget(proj.target)) shipApp({ pushed: { ...pushed, since }, token: res.token });
     } catch (e) { await persistLog('Push failed: ' + e.message, 'err'); toast(e.message, 'err', 8000); }
   }
 
@@ -553,6 +639,11 @@ async function renderProject(page, idParam) {
   }
 
   drawHeader(); drawTasks(); await drawTree();
+  drawCi();
+  if (isMobileTarget(proj.target) && proj.ci && ['queued', 'in_progress'].includes(proj.ci.status) && proj.ci.repo) {
+    const [owner, name] = proj.ci.repo.split('/');
+    findGithubToken().then((token) => token && shipApp({ token, pushed: { owner, name, sha: proj.ci.sha, changed: true, url: proj.ci.repoUrl, since: proj.ci.since } }));
+  }
   if (query && query.includes('run=1')) { history.replaceState(null, '', `#/builder/${id}`); run(); }
   return () => abort?.abort();
 }

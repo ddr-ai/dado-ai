@@ -171,6 +171,36 @@ def main():
             ok("GitHub access: pasted token saved as full-permission connector the builder uses", gh["login"] == "ddr-ai" and gh["tok"] == "ghp_testtoken123" and gh["allow"] is True)
             page.goto(base + "#/chat"); page.goto(base + "#/builder"); page.wait_for_timeout(500); page.wait_for_selector("#githubAccess:has-text('Full access')", timeout=5000)
             ok("GitHub access card shows Full access", True)
+            # Mobile targets: workflow always present (APK + unsigned IPA + release); push is ONE commit; watcher returns downloads
+            commits = []
+            def gh_api(route):
+                u, m = route.request.url, route.request.method
+                hdr = {"access-control-allow-origin": "*", "content-type": "application/json"}
+                body = None
+                if u.endswith("/user"): body = {"login": "ddr-ai"}
+                elif u.endswith("/repos/ddr-ai/mob"): body = {"default_branch": "main"}
+                elif "/git/ref/heads/main" in u: body = {"object": {"sha": "p1"}}
+                elif u.endswith("/git/commits/p1"): body = {"tree": {"sha": "t0"}}
+                elif u.endswith("/git/trees"): body = {"sha": "t1"}
+                elif u.endswith("/git/commits") and m == "POST": commits.append(1); body = {"sha": "c1"}
+                elif "/git/refs/heads/main" in u: body = {"ref": "refs/heads/main"}
+                elif "/workflows/build-native.yml/runs" in u: body = {"workflow_runs": [{"id": 7, "run_number": 3, "status": "completed", "conclusion": "success", "html_url": "https://github.com/ddr-ai/mob/actions/runs/7", "created_at": "2099-01-01T00:00:00Z"}]}
+                elif u.endswith("/actions/runs/7/jobs"): body = {"jobs": [{"name": "android", "status": "completed", "conclusion": "success"}, {"name": "ios", "status": "completed", "conclusion": "success"}]}
+                elif u.endswith("/releases/tags/build-3"): body = {"html_url": "https://github.com/ddr-ai/mob/releases/tag/build-3", "assets": [{"name": "mob.apk", "browser_download_url": "https://github.com/ddr-ai/mob/releases/download/build-3/mob.apk", "size": 5}, {"name": "mob-unsigned.ipa", "browser_download_url": "https://github.com/ddr-ai/mob/releases/download/build-3/mob-unsigned.ipa", "size": 5}]}
+                if body is None: return route.fulfill(status=404, headers=hdr, body='{"message":"Not Found"}')
+                route.fulfill(status=200, headers=hdr, body=json.dumps(body))
+            page.unroute("https://api.github.com/user")
+            page.route("https://api.github.com/**", gh_api)
+            mob = page.evaluate("""async () => { const T = await import('./js/templates.js'); const G = await import('./js/github.js');
+                const fixed = T.ensureNativeBuild('mobile', 'Mob', { 'index.html': '<h1>hi</h1>', 'app.js': 'x()', 'package.json': '{"name":"mob","dependencies":{"lodash":"1"}}' });
+                const wf = fixed['.github/workflows/build-native.yml'] || '';
+                const p = await G.pushProject({ token: 't', repo: 'mob', files: { 'a.txt': 'a', 'b.txt': 'b', 'c.txt': 'c' } });
+                const w = await G.watchNativeBuild({ token: 't', owner: 'ddr-ai', name: 'mob', sha: p.sha, pollMs: 10 });
+                return { apk: wf.includes('.apk') && wf.includes('assembleDebug'), ipa: wf.includes('-unsigned.ipa') && wf.includes('iphoneos'), rel: wf.includes('action-gh-release'), www: !!fixed['www/index.html'], keepDeps: JSON.parse(fixed['package.json']).dependencies.lodash === '1' && !!JSON.parse(fixed['package.json']).dependencies['@capacitor/ios'], sha: p.sha, assets: w.assets.map(a => a.name), concl: w.conclusion }; }""")
+            ok("iOS/Android projects always get the APK + IPA workflow with a release", mob["apk"] and mob["ipa"] and mob["rel"] and mob["www"] and mob["keepDeps"], str(mob))
+            ok("push sends the whole project as one commit", mob["sha"] == "c1" and len(commits) == 1, f"{len(commits)} commits")
+            ok("build watcher returns the APK and IPA downloads", mob["concl"] == "success" and mob["assets"] == ["mob.apk", "mob-unsigned.ipa"], str(mob["assets"]))
+            page.unroute("https://api.github.com/**")
             page.goto(base + "#/builder")
             data = open(dl.value.path(), "rb").read()
             z = zipfile.ZipFile(io.BytesIO(data))

@@ -4,9 +4,9 @@
 export const TARGETS = {
   pwa: { label: 'PWA (installable web app)', webDir: '.', stack: 'Static HTML/CSS/JS PWA, no build step' },
   website: { label: 'Website (static)', webDir: '.', stack: 'Static HTML/CSS/JS website, no build step' },
-  android: { label: 'Android (Capacitor)', webDir: 'www', stack: 'Capacitor 7 wrapping a static web app in www/; Android APK built by GitHub Actions' },
-  ios: { label: 'iOS (Capacitor)', webDir: 'www', stack: 'Capacitor 7 wrapping a static web app in www/; iOS simulator build by GitHub Actions (signing needs an Apple account)' },
-  mobile: { label: 'Android + iOS (Capacitor)', webDir: 'www', stack: 'Capacitor 7 wrapping a static web app in www/; Android + iOS built by GitHub Actions' },
+  android: { label: 'Android (Capacitor)', webDir: 'www', stack: 'Capacitor 7 wrapping a static web app in www/; installable Android APK built by GitHub Actions' },
+  ios: { label: 'iOS (Capacitor)', webDir: 'www', stack: 'Capacitor 7 wrapping a static web app in www/; installable IPA (unsigned, sideload with AltStore/SideStore) built by GitHub Actions' },
+  mobile: { label: 'Android + iOS (Capacitor)', webDir: 'www', stack: 'Capacitor 7 wrapping a static web app in www/; Android APK + iOS IPA built by GitHub Actions' },
   tauri: { label: 'Desktop – Tauri (Win/Mac/Linux)', webDir: 'dist', stack: 'Tauri 2 with a static web frontend in dist/; installers built by GitHub Actions' },
   electron: { label: 'Desktop – Electron (Win/Mac/Linux)', webDir: 'app', stack: 'Electron with a static web frontend in app/; installers built by electron-builder on GitHub Actions' },
 };
@@ -106,10 +106,12 @@ const CAP_ANDROID_JOB = `  android:
       - run: '[ -d android ] || npx cap add android'
       - run: npx cap sync android
       - run: cd android && chmod +x gradlew && ./gradlew assembleDebug
+      - name: Collect APK
+        run: mkdir -p dist && cp android/app/build/outputs/apk/debug/app-debug.apk "dist/\${APP}.apk"
       - uses: actions/upload-artifact@v4
         with:
-          name: android-debug-apk
-          path: android/app/build/outputs/apk/debug/*.apk
+          name: android-apk
+          path: dist/*.apk
 `;
 const CAP_IOS_JOB = `  ios:
     runs-on: macos-latest
@@ -121,16 +123,55 @@ const CAP_IOS_JOB = `  ios:
       - run: npm install
       - run: '[ -d ios ] || npx cap add ios'
       - run: npx cap sync ios
-      - name: Build for iOS Simulator (unsigned)
+      - name: Build unsigned IPA (for AltStore / SideStore / your own signing)
         run: |
           cd ios/App
-          if [ -d App.xcworkspace ]; then TARGET="-workspace App.xcworkspace"; else TARGET="-project App.xcodeproj"; fi
-          xcodebuild $TARGET -scheme App -configuration Debug -sdk iphonesimulator -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+          if [ -d App.xcworkspace ]; then T="-workspace App.xcworkspace"; else T="-project App.xcodeproj"; fi
+          xcodebuild $T -scheme App -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+          rm -rf Payload && mkdir Payload && cp -R build/Build/Products/Release-iphoneos/App.app Payload/
+          mkdir -p ../../dist && zip -qry "../../dist/\${APP}-unsigned.ipa" Payload
       - uses: actions/upload-artifact@v4
         with:
-          name: ios-simulator-app
-          path: ios/App/build/Build/Products/Debug-iphonesimulator/*.app
+          name: ios-ipa
+          path: dist/*.ipa
 `;
+const RELEASE_JOB = (needs) => `  release:
+    needs: [${needs.join(', ')}]
+    if: \${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-\${{ github.run_number }}
+          name: \${{ env.APP }} build \${{ github.run_number }}
+          prerelease: true
+          files: dist/*
+`;
+
+export const NATIVE_WORKFLOW_PATH = '.github/workflows/build-native.yml';
+export const isMobileTarget = (t) => ['android', 'ios', 'mobile'].includes(t);
+export const mobilePlatforms = (t) => (t === 'mobile' ? ['android', 'ios'] : t === 'android' ? ['android'] : t === 'ios' ? ['ios'] : []);
+
+function nativeWorkflow(name, platforms) {
+  return `name: Build native apps
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: build-native-\${{ github.ref }}
+  cancel-in-progress: true
+env:
+  APP: ${pkgName(name)}
+jobs:
+${platforms.includes('android') ? CAP_ANDROID_JOB : ''}${platforms.includes('ios') ? CAP_IOS_JOB : ''}${RELEASE_JOB(platforms)}`;
+}
 
 function capacitor(name, platforms) {
   const deps = { '@capacitor/core': '^7.0.0' };
@@ -140,15 +181,47 @@ function capacitor(name, platforms) {
   return {
     'package.json': JSON.stringify({ name: pkgName(name), version: '0.1.0', private: true, scripts: { sync: 'cap sync', android: 'cap open android', ios: 'cap open ios' }, dependencies: deps, devDependencies: dev }, null, 2) + '\n',
     'capacitor.config.json': JSON.stringify({ appId: appId(name), appName: name, webDir: 'www' }, null, 2) + '\n',
-    '.gitignore': 'node_modules/\nandroid/app/build/\nios/App/build/\n',
-    '.github/workflows/build-native.yml': `name: Build native apps
-on:
-  push:
-    branches: [main]
-  workflow_dispatch:
-jobs:
-${platforms.includes('android') ? CAP_ANDROID_JOB : ''}${platforms.includes('ios') ? CAP_IOS_JOB : ''}`,
+    '.gitignore': 'node_modules/\nandroid/app/build/\nios/App/build/\ndist/\n',
+    [NATIVE_WORKFLOW_PATH]: nativeWorkflow(name, platforms),
   };
+}
+
+/** For iOS/Android targets: returns the files to write so the project always has a working
+ *  CI that builds an installable APK / IPA and publishes them as a GitHub Release. */
+export function ensureNativeBuild(target, name, files) {
+  const platforms = mobilePlatforms(target);
+  if (!platforms.length) return {};
+  const want = capacitor(name, platforms);
+  const out = {};
+  if (files[NATIVE_WORKFLOW_PATH] !== want[NATIVE_WORKFLOW_PATH]) out[NATIVE_WORKFLOW_PATH] = want[NATIVE_WORKFLOW_PATH];
+  // package.json: keep the app's own deps, make sure Capacitor is there.
+  let pkg = null;
+  try { pkg = JSON.parse(files['package.json'] || ''); } catch {}
+  const base = JSON.parse(want['package.json']);
+  if (!pkg || typeof pkg !== 'object') pkg = base;
+  pkg.dependencies = { ...(pkg.dependencies || {}), ...Object.fromEntries(Object.entries(base.dependencies).filter(([k]) => !(pkg.dependencies || {})[k])) };
+  pkg.devDependencies = { ...(pkg.devDependencies || {}), ...Object.fromEntries(Object.entries(base.devDependencies).filter(([k]) => !(pkg.devDependencies || {})[k])) };
+  pkg.name = pkg.name || base.name; pkg.version = pkg.version || '0.1.0';
+  const pj = JSON.stringify(pkg, null, 2) + '\n';
+  if (pj !== files['package.json']) out['package.json'] = pj;
+  // capacitor.config.json with webDir www.
+  let cap = null;
+  try { cap = JSON.parse(files['capacitor.config.json'] || ''); } catch {}
+  const capBase = JSON.parse(want['capacitor.config.json']);
+  cap = { ...capBase, ...(cap && typeof cap === 'object' ? cap : {}), webDir: 'www' };
+  if (!/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/i.test(cap.appId || '')) cap.appId = capBase.appId;
+  const cj = JSON.stringify(cap, null, 2) + '\n';
+  if (cj !== files['capacitor.config.json']) out['capacitor.config.json'] = cj;
+  if (!files['.gitignore']) out['.gitignore'] = want['.gitignore'];
+  // Web code must live in www/: copy root-level web files there if the model wrote them at the root.
+  if (files['www/index.html'] == null) {
+    const skip = /^(package(-lock)?\.json|capacitor\.config\.(json|ts)|README\.md|BUILDING\.md|\.gitignore|\.nojekyll)$/i;
+    for (const [p, c] of Object.entries(files)) {
+      if (p.startsWith('.github/') || p.startsWith('www/') || p.startsWith('android/') || p.startsWith('ios/') || p.startsWith('node_modules/') || skip.test(p)) continue;
+      if (/\.(html?|css|m?js|json|svg|webmanifest|txt|png|jpe?g|ico)$/i.test(p)) out['www/' + p] = c;
+    }
+  }
+  return out;
 }
 
 function tauri(name) {

@@ -10,6 +10,7 @@ import { findGithubToken } from '../tools.js';
 import { fileToAttachment, attachmentChip } from './chat.js';
 import { listSkills, selectSkills, skillsPrompt } from '../skills.js';
 import * as mem from '../builder-memory.js';
+import * as gha from '../github-access.js';
 import { staticCheck, runtimeCheck, entryFor, previewUrl } from '../builder-check.js';
 
 const TASK_ROUTE = { plan: 'plan', frontend: 'frontend', ui: 'frontend', backend: 'backend', review: 'review', debug: 'review', docs: 'docs', vision: 'vision', files: 'longctx' };
@@ -124,6 +125,7 @@ async function renderHome(page) {
         h('label.switch', review, h('span.small', 'Review & debug pass')), h('div.grow'), go),
       h('div.row.small', { style: { marginTop: '10px' } }, h('span.muted', 'Routing:'), ...routeSummary, h('a', { href: '#/settings' }, 'edit')),
       h('p.small.muted', 'Native targets (Android, iOS, desktop) get a GitHub Actions workflow; binaries are built by CI after you push, not in the browser.')),
+    githubCard(),
     memoryCard(),
     h('h2', 'Projects'),
     projects.length ? h('div.grid2', projects.map((p) => h('a.card', { href: `#/builder/${p.id}`, style: { textDecoration: 'none', color: 'inherit', display: 'block' } },
@@ -131,6 +133,35 @@ async function renderHome(page) {
       h('div.small.muted', (TARGETS[p.target]?.label || p.target) + ' · ' + new Date(p.updated_at).toLocaleString()),
       h('div.small', { style: { marginTop: '6px', color: 'var(--muted)' } }, (p.prompt || '').slice(0, 120))))) : h('div.empty', 'No projects yet.'),
   );
+}
+
+function githubCard() {
+  const card = h('div.card', { id: 'githubAccess' });
+  const draw = async () => {
+    const c = await gha.githubConnector();
+    const ok = !!(c && !c.locked && c.secrets?.token);
+    card.innerHTML = '';
+    const miss = ok ? gha.missingScopes(c.config?.scopes || []) : [];
+    card.append(
+      h('div.row', h('strong.grow', '🐙 GitHub access'), h('span.pill' + (ok ? (miss.length ? '.warn' : '.ok') : '.warn'), ok ? (miss.length ? 'Limited' : 'Full access') : c?.locked ? 'Locked' : 'Not connected')),
+      ok ? h('p.small.muted', `Signed in as ${c.config.login || 'GitHub'} · ${(c.config.scopes || []).length ? (c.config.scopes || []).length + ' scopes' : 'fine-grained token'}${miss.length ? ' · missing ' + miss.join(', ') : ''}. The builder uses it to create repos, push and run Actions.`)
+        : h('p.small.muted', 'Tap Get token: GitHub opens with every permission ticked. Pick an expiration, tap Generate token, copy it, come back and tap Paste token.'),
+      h('div.row',
+        h('button.btn.sm' + (ok ? '' : '.primary'), { id: 'ghGetToken', onclick: () => window.open(gha.newTokenUrl(), '_blank', 'noopener') }, ok ? 'New token' : '1. Get token'),
+        h('button.btn.sm' + (ok ? '' : '.primary'), { id: 'ghPasteToken', onclick: paste }, ok ? 'Replace token' : '2. Paste token'),
+        ok ? h('button.btn.sm.ghost', { onclick: async () => { if (!(await confirmDialog('Remove GitHub token?', 'Dado forgets it. Revoke it on GitHub too if you no longer need it.', 'Remove'))) return; await gha.removeToken(); toast('GitHub token removed', 'ok'); draw(); } }, 'Remove') : null));
+  };
+  async function paste() {
+    let val = '';
+    try { val = (await navigator.clipboard.readText()).trim(); } catch {}
+    if (!/^(ghp_|github_pat_)/.test(val)) val = await promptDialog('Paste GitHub token', 'The token GitHub showed after Generate (starts with ghp_)', '', { type: 'password', placeholder: 'ghp_…' });
+    if (!val) return;
+    try { const info = await gha.saveToken(val); toast(`GitHub connected as ${info.login}`, 'ok'); }
+    catch (e) { toast(e.message, 'err', 8000); }
+    draw();
+  }
+  draw();
+  return card;
 }
 
 function memoryCard() {

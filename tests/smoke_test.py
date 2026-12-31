@@ -162,6 +162,15 @@ def main():
                 page.click("button:has-text('Export ZIP')")
             page.goto(base + "#/builder"); page.wait_for_selector("#builderMemory:has-text('1 lessons learned')", timeout=5000)
             ok("builder memory card shows lessons", True)
+            # GitHub access card: prefilled token URL with all scopes, paste saves a full-permission GitHub connector
+            page.route("https://api.github.com/user", lambda r: r.fulfill(status=200, headers={"x-oauth-scopes": "repo, workflow, delete_repo, admin:org", "access-control-allow-origin": "*", "access-control-expose-headers": "x-oauth-scopes", "content-type": "application/json"}, body='{"login":"ddr-ai"}'))
+            gh = page.evaluate("""async () => { const G = await import('./js/github-access.js'); const T = await import('./js/tools.js');
+                const u = new URL(G.newTokenUrl()); const info = await G.saveToken('ghp_testtoken123');
+                return { scopes: u.searchParams.get('scopes'), host: u.host, path: u.pathname, login: info.login, tok: await T.findGithubToken(), allow: (await G.githubConnector()).allowWithoutAsking }; }""")
+            ok("GitHub access: token page pre-ticks repo/workflow/delete_repo", gh["host"] == "github.com" and gh["path"] == "/settings/tokens/new" and all(x in gh["scopes"].split(",") for x in ["repo","workflow","delete_repo","admin:org"]), str(gh))
+            ok("GitHub access: pasted token saved as full-permission connector the builder uses", gh["login"] == "ddr-ai" and gh["tok"] == "ghp_testtoken123" and gh["allow"] is True)
+            page.goto(base + "#/chat"); page.goto(base + "#/builder"); page.wait_for_timeout(500); page.wait_for_selector("#githubAccess:has-text('Full access')", timeout=5000)
+            ok("GitHub access card shows Full access", True)
             page.goto(base + "#/builder")
             data = open(dl.value.path(), "rb").read()
             z = zipfile.ZipFile(io.BytesIO(data))

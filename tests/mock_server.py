@@ -89,6 +89,16 @@ class H(BaseHTTPRequestHandler):
             msgs = body.get("messages", [])
             system = msgs[0]["content"] if msgs and msgs[0]["role"] == "system" else ""
             last = msgs[-1]
+            if "TRUNCATE_TEST" in str(last.get("content")):
+                part1 = "=== FILE: big.js ===\nexport const alpha = 1;\n"
+                chunks = self.text_chunks(part1, model)
+                chunks.append({"id": "x", "model": model, "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}], "usage": {"prompt_tokens": 20, "completion_tokens": 12, "total_tokens": 32}})
+                return self.stream(chunks)
+            if "Continue outputting from the EXACT next character" in str(last.get("content")):
+                part2 = "export const beta = 2;\n=== END FILE ===\n"
+                chunks = self.text_chunks(part2, model)
+                chunks.append({"id": "x", "model": model, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 35, "completion_tokens": 12, "total_tokens": 47}})
+                return self.stream(chunks)
             if "lead architect" in system:
                 return self.stream(self.text_chunks(json.dumps(PLAN), model))
             if "Dado's debugger" in system:
@@ -96,6 +106,9 @@ class H(BaseHTTPRequestHandler):
                 return self.stream(self.text_chunks(fix, model))
             if "code reviewer" in system:
                 return self.stream(self.text_chunks("LGTM", model))
+            if "Requested feature / change" in str(last.get("content")):
+                patch = "=== PATCH: app.js ===\n<<<<<<< SEARCH\ndocument.getElementById('inc').onclick=()=>{el.textContent=localStorage.n=++n;};\n=======\ndocument.getElementById('inc').onclick=()=>{n+=2;el.textContent=localStorage.n=n;};\n>>>>>>> REPLACE\n=== END PATCH ===\n"
+                return self.stream(self.text_chunks(patch, model))
             if "YOUR TASK" in str(last.get("content")):
                 for title, files in FILES.items():
                     if ("YOUR TASK" in last["content"]) and (title in last["content"].split("YOUR TASK")[1].split("\n")[0]):

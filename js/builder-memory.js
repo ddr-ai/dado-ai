@@ -1,5 +1,5 @@
-// Dado Builder memory: everything the builder learns from errors, in its own local database ("dado-builder")
-// and its own Supabase project, separate from Dado's chat/connector data.
+// Dado Builder memory: everything the builder learns from errors and per-model performance stats,
+// in its own local database ("dado-builder") and its own Supabase project, separate from Dado's chat/connector data.
 import { uid, now, toast } from './util.js';
 
 const CKEY = 'dado.builderdb';
@@ -7,6 +7,7 @@ const CKEY = 'dado.builderdb';
 export const DEFAULT_CFG = { url: 'https://gnxtrdsyrmbpdbebtkzz.supabase.co', anonKey: 'sb_publishable_8bxhuMpGWvlkx5Kzztn7yQ_9bzbLF5o' };
 const STORES = { lessons: 'builder_lessons', errors: 'builder_errors', runs: 'builder_runs' };
 let dbp = null, client = null, user = null, initP = null;
+let modelStatsCache = {}; // "providerId|model" -> { provider, model, calls, ok, fmtFail, trunc, clean, dirty, msTotal, byTask: {} }
 const listeners = new Set();
 export const onChange = (fn) => { listeners.add(fn); return () => listeners.delete(fn); };
 const emit = () => listeners.forEach((f) => { try { f(); } catch {} });
@@ -27,6 +28,14 @@ export async function list(name) { return P((await store(name)).getAll()); }
 async function getRec(name, id) { return P((await store(name)).get(id)); }
 async function putLocal(name, rec) { await P((await store(name, 'readwrite')).put(rec)); return rec; }
 async function kv(k, v) { const s = await store('kv', v === undefined ? 'readonly' : 'readwrite'); return v === undefined ? P(s.get(k)) : P(s.put(v, k)); }
+
+async function loadModelStats() {
+  try {
+    const saved = await kv('model_stats');
+    if (saved && typeof saved === 'object') modelStatsCache = saved;
+  } catch {}
+  return modelStatsCache;
+}
 
 async function put(name, rec) {
   rec = { ...rec, id: rec.id || uid(), updated_at: now(), created_at: rec.created_at || now(), _dirty: true };
@@ -51,6 +60,7 @@ export const isCloud = () => !!(client && user);
 export function init() {
   if (initP) return initP;
   initP = (async () => {
+    await loadModelStats();
     const cfg = getConfig();
     if (!cfg) return null;
     try {
@@ -122,6 +132,53 @@ export function sync() {
   return syncing;
 }
 
+// ---------- model performance leaderboard ----------
+/** Records how a (provider, model) performed on a builder task so the router promotes reliable coders. */
+export async function recordModelOutcome({ provider, providerName, model, task = 'backend', ok = true, fmtFail = false, truncated = false, cleanCheck = null, ms = 0 }) {
+  if (!provider || !model) return;
+  await loadModelStats();
+  const key = `${provider}|${model}`;
+  const cur = modelStatsCache[key] || { provider, providerName: providerName || provider, model, calls: 0, ok: 0, fmtFail: 0, trunc: 0, clean: 0, dirty: 0, msTotal: 0, byTask: {} };
+  if (providerName) cur.providerName = providerName;
+  if (cleanCheck === null) {
+    cur.calls += 1;
+    if (ok && !fmtFail) cur.ok += 1;
+    if (fmtFail) cur.fmtFail += 1;
+    if (truncated) cur.trunc += 1;
+    if (ms > 0) cur.msTotal += ms;
+    const bt = cur.byTask[task] || { calls: 0, ok: 0, fmtFail: 0 };
+    bt.calls += 1;
+    if (ok && !fmtFail) bt.ok += 1;
+    if (fmtFail) bt.fmtFail += 1;
+    cur.byTask[task] = bt;
+  } else if (cleanCheck === true) {
+    cur.clean += 1;
+  } else if (cleanCheck === false) {
+    cur.dirty += 1;
+  }
+  cur.updated_at = now();
+  modelStatsCache[key] = cur;
+  await kv('model_stats', modelStatsCache).catch(() => {});
+  emit();
+}
+
+/** Synchronous score adjustment (-8 to +6) from observed Builder performance for (provider, model, task). */
+export function modelBonus(provider, model, task) {
+  const s = modelStatsCache[`${provider}|${model}`];
+  if (!s || !s.calls) return 0;
+  const bt = (task && s.byTask?.[task]) || s;
+  const rate = bt.calls ? (bt.ok - bt.fmtFail * 1.5) / bt.calls : 0;
+  const checkTotal = (s.clean || 0) + (s.dirty || 0);
+  const checkBonus = checkTotal ? ((s.clean - s.dirty * 0.8) / checkTotal) * 3 : 0;
+  const raw = rate * 3 + checkBonus - (s.trunc ? Math.min(2, s.trunc * 0.5) : 0);
+  return Math.max(-8, Math.min(6, raw));
+}
+
+export async function getModelStats() {
+  await loadModelStats();
+  return Object.values(modelStatsCache).sort((a, b) => (modelBonus(b.provider, b.model) - modelBonus(a.provider, a.model)) || (b.ok - a.ok));
+}
+
 // ---------- learning ----------
 /** Normalizes an error so the same mistake matches across projects: no line numbers, URLs, quoted names or numbers. */
 export function signature(msg) {
@@ -171,8 +228,9 @@ export function lessonsPrompt(lessons) {
   return `\n\nLESSONS FROM PAST BUILDS (learned from real errors; follow them):\n${lessons.map((l, i) => `${i + 1}. ${l.lesson}${l.error ? ` (seen as: ${l.error.split('\n')[0].slice(0, 120)})` : ''}`).join('\n')}`;
 }
 export async function stats() {
+  await loadModelStats();
   const [lessons, errors, runs] = await Promise.all([list('lessons'), list('errors'), list('runs')]);
-  return { lessons: lessons.length, errors: errors.length, fixed: errors.filter((e) => e.fixed).length, runs: runs.length, cloud: isCloud(), email: user?.email, configured: !!getConfig() };
+  return { lessons: lessons.length, errors: errors.length, fixed: errors.filter((e) => e.fixed).length, runs: runs.length, modelsTracked: Object.keys(modelStatsCache).length, cloud: isCloud(), email: user?.email, configured: !!getConfig() };
 }
-export async function exportAll() { return { lessons: await list('lessons'), errors: await list('errors'), runs: await list('runs') }; }
+export async function exportAll() { return { lessons: await list('lessons'), errors: await list('errors'), runs: await list('runs'), modelStats: await getModelStats() }; }
 export const notify = (m) => toast('🧠 ' + m, 'ok', 3500);

@@ -104,6 +104,26 @@ export function pfetch(url, init = {}, useProxy = false) {
   return fetch(proxied(url, useProxy), init);
 }
 
+export function parseRetryMs(headers) {
+  if (!headers?.get) return 0;
+  const ra = headers.get('retry-after');
+  if (ra) {
+    const n = Number(ra);
+    if (Number.isFinite(n) && n > 0) return Math.min(n * 1000, 3600e3);
+    const dt = Date.parse(ra);
+    if (Number.isFinite(dt) && dt > Date.now()) return Math.min(dt - Date.now(), 3600e3);
+  }
+  const rst = headers.get('x-ratelimit-reset-requests') || headers.get('x-ratelimit-reset-tokens') || headers.get('x-ratelimit-reset');
+  if (rst) {
+    const m = String(rst).match(/^(?:(\d+)m)?(\d+(?:\.\d+)?)s$/i);
+    if (m) return Math.min(((+(m[1] || 0) * 60) + +m[2]) * 1000, 3600e3);
+    const n = Number(rst);
+    if (Number.isFinite(n) && n > 1e9) return Math.min(Math.max(0, n * (n < 1e12 ? 1000 : 1) - Date.now()), 3600e3);
+    if (Number.isFinite(n) && n > 0) return Math.min(n * 1000, 3600e3);
+  }
+  return 0;
+}
+
 /** Turns a failed fetch into a readable error that keeps the provider's own message. */
 export async function httpError(res, label = '') {
   let body = '';
@@ -111,7 +131,9 @@ export async function httpError(res, label = '') {
   let msg = body;
   try { const j = JSON.parse(body); msg = j.error?.message || j.error_description || j.message || (typeof j.error === 'string' ? j.error : '') || JSON.stringify(j.error || j).slice(0, 400); } catch {}
   const err = new Error(`${label ? label + ': ' : ''}HTTP ${res.status}${msg ? ' – ' + String(msg).slice(0, 500) : ''}`);
-  err.status = res.status; err.body = body;
+  err.status = res.status; err.body = body; err.headers = res.headers;
+  const retryMs = parseRetryMs(res.headers);
+  if (retryMs > 0) err.retryAfterMs = retryMs;
   return err;
 }
 export function corsHint(e) {

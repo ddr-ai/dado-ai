@@ -177,6 +177,73 @@ def main():
             ok("builder finds errors, fixes them and confirms the fix", "Missing file" in logtxt and "fixed and confirmed" in logtxt and page.locator(".tree .node[data-path='helpers.js']").count() == 1)
             ok("Kilo Code plans and designs; builder builds from it (DESIGN.md)", "Kilo Code planned" in logtxt and "designed 1 screen" in logtxt and page.locator(".tree .node[data-path='DESIGN.md']").count() == 1, str(kilo_calls[:3]))
             ok("builder learns a lesson and stores it in its own database", "learned 1 lesson" in logtxt and page.evaluate("async () => (await (await import('./js/builder-memory.js')).list('lessons')).length") >= 1)
+            # Inline Split Live Preview + surgical PATCH change + Undo checkpoint
+            page.click(".seg button:has-text('Split')")
+            page.wait_for_selector(".preview-pane iframe", timeout=5000)
+            ok("inline Split preview renders live generated PWA", page.locator(".preview-pane iframe").count() == 1)
+            page.fill(".iterate-bar input", "Increment by 2 on tap")
+            page.keyboard.press("Enter")
+            page.wait_for_selector(".log >> text=Updated: app.js", timeout=20000)
+            page.wait_for_selector(".pill.ok:has-text('done')", timeout=20000)
+            patched_js = page.evaluate("""async () => {
+                const D = await import('./js/db.js');
+                const rows = await D.all('project_files');
+                return {
+                    app: rows.find(r => r.path === 'app.js')?.content || '',
+                    sw: rows.find(r => r.path === 'sw.js')?.content || ''
+                };
+            }""")
+            ok("surgical PATCH updates app.js while keeping untouched code", "n+=2" in patched_js["app"] and "formatCount" in patched_js["app"])
+            ok("generated PWA sw.js SHELL auto-syncs new modules", "./helpers.js" in patched_js["sw"], patched_js["sw"][:160])
+            page.click("button:has-text('Undo')")
+            page.wait_for_timeout(400)
+            restored_js = page.evaluate("async () => { const D = await import('./js/db.js'); return (await D.all('project_files')).find(r => r.path === 'app.js')?.content || ''; }")
+            ok("undo checkpoint restores pre-change code in one click", "++n" in restored_js and "n+=2" not in restored_js)
+            # Deep static checks, Project Symbol Map, DAG waves, capability ranking, model leaderboard, and auto-continue
+            adv = page.evaluate("""async () => {
+                const C = await import('./js/builder-check.js');
+                const PC = await import('./js/project-context.js');
+                const P = await import('./js/providers.js');
+                const R = await import('./js/routing.js');
+                const M = await import('./js/builder-memory.js');
+                const badFiles = {
+                    'index.html': '<!doctype html><body><div id="real"></div><script type="module" src="./app.js"></script></body>',
+                    'store.js': 'export function loadItems() { return []; }',
+                    'app.js': 'import { wrongExport } from "./store.js";\\ndocument.getElementById("ghost").textContent = "x";\\n// ... rest of code\\n',
+                    'broken.js': 'export function oops() { if (true) { return 1; }'
+                };
+                const errs = C.staticCheck(badFiles, '.').map(e => e.message).join(' | ');
+                const pmap = PC.buildProjectMap({ 'index.html': '<div id="hero"></div>', 'store.js': 'export function saveItem(){ localStorage.setItem("items","[]"); }' });
+                const ctx = PC.smartFilesContext({ 'index.html': '<div id="hero"></div>', 'DESIGN.md': '# dup' }, { webDir: '.', includeDesignMd: false });
+                const waves = PC.scheduleTaskWaves([
+                    { id: 't1', type: 'backend', files: ['store.js'], dependsOn: [] },
+                    { id: 't2', type: 'frontend', files: ['ui.js'], dependsOn: ['t1'] },
+                    { id: 't3', type: 'backend', files: ['stats.js'], dependsOn: ['t1'] },
+                    { id: 't4', type: 'docs', files: ['README.md'], dependsOn: ['t2', 't3'] }
+                ]).map(w => w.map(t => t.id));
+                const fitStrong = P.modelFitness({}, 'openai/gpt-oss-120b', 'backend');
+                const fitTiny = P.modelFitness({}, 'llama-3-8b-instant', 'backend');
+                const cont = await R.routedChat({ task: 'backend', messages: [{ role: 'user', content: 'TRUNCATE_TEST' }], autoContinue: true });
+                const parsedCont = PC.parseFileBlocks(cont.text);
+                const mstats = await M.getModelStats();
+                return {
+                    hasImportErr: errs.includes('wrongExport') && errs.includes('loadItems'),
+                    hasDomErr: errs.includes('#ghost'),
+                    hasStubErr: errs.includes('Elided placeholder'),
+                    hasBraceErr: errs.includes('Unclosed "{"'),
+                    mapOk: pmap.includes('saveItem') && pmap.includes('#hero') && !ctx.includes('# dup'),
+                    waves,
+                    fitBetter: fitStrong > fitTiny,
+                    continued: cont.continued === 1 && (parsedCont['big.js'] || '').includes('alpha = 1') && (parsedCont['big.js'] || '').includes('beta = 2'),
+                    trackedModels: mstats.length >= 1
+                };
+            }""")
+            ok("staticCheck catches ES module export mismatch, missing DOM ID, elided stub, and unclosed braces",
+               adv["hasImportErr"] and adv["hasDomErr"] and adv["hasStubErr"] and adv["hasBraceErr"], json.dumps(adv))
+            ok("project symbol map, smart context deduplication, and parallel DAG waves work",
+               adv["mapOk"] and adv["waves"] == [["t1"], ["t2", "t3"], ["t4"]], str(adv["waves"]))
+            ok("capability-based modelFitness, leaderboard tracking, and finish_reason=length autoContinue work",
+               adv["fitBetter"] and adv["continued"] and adv["trackedModels"], json.dumps(adv))
             with page.expect_download() as dl:
                 page.click("button:has-text('Export ZIP')")
             page.goto(base + "#/builder"); page.wait_for_selector("#builderMemory:has-text('1 lessons learned')", timeout=5000)

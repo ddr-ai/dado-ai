@@ -1,6 +1,7 @@
 // LLM provider registry and streaming adapters (OpenAI-compatible + native Gemini). All calls go straight from the browser.
 import * as db from './db.js';
 import * as kilo from './kilo.js';
+import * as limits from './limits.js';
 import { pfetch, httpError, sse, uid, corsHint, getSettings } from './util.js';
 
 export const DEFAULT_PROVIDERS = [
@@ -15,7 +16,7 @@ export const DEFAULT_PROVIDERS = [
     keyUrl: 'https://console.groq.com/keys', note: 'Fast reasoning. Default for review/debug.' },
   { id: 'openrouter', name: 'OpenRouter', kind: 'openai', baseUrl: 'https://openrouter.ai/api/v1',
     models: ['auto:free'], visionModels: '', enabled: true, builtin: true, freeOnly: true,
-    keyUrl: 'https://openrouter.ai/settings/keys', note: '":free" models. "auto:free" picks the largest-context free model. Fallback / long context.' },
+    keyUrl: 'https://openrouter.ai/settings/keys', note: '":free" models. "auto:free" picks the best coding-capable free model. Fallback / long context.' },
   { id: 'vaaya', name: 'Vaaya', kind: 'openai', baseUrl: 'https://vaaya.ai/api/llm/v1',
     models: ['vaaya/free', 'openai/gpt-oss-120b:free', 'deepseek/deepseek-v4.1-flash:free', 'google/gemma-4-26b-a4b-it:free', 'openai/gpt-oss-20b:free'],
     visionModels: '', enabled: true, builtin: true, freeOnly: true, useProxy: true, limits: { rpm: 30, tpd: 200000 },
@@ -44,13 +45,51 @@ export async function getProvider(id) { return (await listProviders()).find((p) 
 export async function saveProvider(p) { const r = await db.put('provider_keys', p); cache = null; return r; }
 export async function deleteProvider(id) { await db.del('provider_keys', id); cache = null; }
 export function invalidate() { cache = null; }
-export const hasKey = (p) => !!(p && p.secrets && p.secrets.apiKey) || (p && p.kind === 'openai' && p.noKey);
+export const hasKey = (p) => !!(p && p.secrets && p.secrets.apiKey) || (p && p.kind === 'openai' && (p.noKey || (p.id === 'kilo' && kilo.signedIn(p))));
 
 export function supportsVision(p, model) {
-  const meta = p.modelMeta && p.modelMeta[model];
+  const meta = p?.modelMeta && p.modelMeta[model];
   if (meta && typeof meta.vision === 'boolean') return meta.vision;
-  if (!p.visionModels) return false;
+  if (!p?.visionModels) return false;
   try { return new RegExp(p.visionModels, 'i').test(model); } catch { return false; }
+}
+
+/** Task-aware capability score for ranking models (higher = better suited for the task). */
+export function modelFitness(p, model, task = 'backend') {
+  const id = String(model || '').toLowerCase();
+  const meta = p?.modelMeta?.[model] || {};
+  const health = p?.modelHealth?.[model] || {};
+  let s = 10;
+
+  // Parameter / frontier tier estimation
+  if (/claude-(3[-.]?[57]|4|sonnet|opus)|gpt-(5|4\.1|4o)|o[34](-mini)?|gemini-(4|3|2\.5)-(pro|hydrogen)/i.test(id)) s += 16;
+  else if (/gemini-(3|2\.5)-flash|120b|235b|405b|480b|671b|deepseek-(v[34]|r1)|qwen-?3.*(32b|72b|235b|coder)|codestral|mistral-large/i.test(id)) s += 13;
+  else if (/70b|72b|32b|27b|maverick|gemma-4-26b|qwen/i.test(id)) s += 9;
+  else if (/14b|20b|22b|24b|scout|mistral-small/i.test(id)) s += 6;
+  else if (/\b(1b|2b|3b|4b|7b|8b|9b|nano|mini-128k|instant)\b/i.test(id)) s += 2;
+  else if (/auto(:free|\/free)?|vaaya\/free/.test(id)) s += 8;
+
+  // Task specialization
+  const isCoder = /coder|codestral|claude|gpt-oss-120b|gpt-[45]|qwen|deepseek|gemini/i.test(id);
+  const isReasoner = /r1|o[134]|thinking|reason|120b|pro|hydrogen|claude|deepseek/i.test(id);
+  if ((task === 'frontend' || task === 'backend') && isCoder) s += 5;
+  if ((task === 'plan' || task === 'review') && isReasoner) s += 5;
+  if (task === 'longctx' && (meta.ctx || 0) >= 128000) s += 8;
+  if (task === 'vision') s += supportsVision(p, model) ? 15 : -30;
+  if (task === 'docs' || task === 'chat') {
+    if (health.ms && health.ms < 1800) s += 3;
+  }
+
+  // Context window bonus (helps multi-file builder prompts fit comfortably)
+  const ctx = meta.ctx || (/gemini/.test(id) ? 1000000 : 0);
+  if (ctx >= 200000) s += 4;
+  else if (ctx >= 100000) s += 3;
+  else if (ctx >= 32000) s += 1.5;
+  else if (ctx > 0 && ctx < 16000 && task !== 'chat') s -= 6;
+
+  // Slight tiebreaker for responsiveness without letting tiny weak models beat strong ones
+  if (health.ms) s += Math.max(0, 2.5 - health.ms / 4000);
+  return s;
 }
 
 // ---------- model lists ----------
@@ -64,19 +103,21 @@ export async function fetchModels(p, { all = false } = {}) {
 }
 
 async function fetchModelsRaw(p) {
-  const key = p.secrets?.apiKey;
+  let key = p.secrets?.apiKey;
+  if (p.id === 'kilo' && !key && p.secrets?.kilo) { try { key = await kilo.accessToken(p); } catch {} }
   if (p.kind === 'gemini') {
     const res = await pfetch(`${p.baseUrl}/models?pageSize=1000`, { headers: { 'x-goog-api-key': key } }, p.useProxy);
     if (!res.ok) throw await httpError(res, p.name);
     const j = await res.json();
     return (j.models || []).filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
-      .map((m) => ({ id: m.name.replace(/^models\//, ''), ctx: m.inputTokenLimit, vision: true, label: m.displayName }));
+      .map((m) => ({ id: m.name.replace(/^models\//, ''), ctx: m.inputTokenLimit, outCtx: m.outputTokenLimit, vision: true, label: m.displayName }));
   }
   const res = await pfetch(`${p.baseUrl}/models`, { headers: key ? { Authorization: `Bearer ${key}` } : {} }, p.useProxy);
   if (!res.ok) throw await httpError(res, p.name);
   const j = await res.json();
   let list = (j.data || j.models || []).map((m) => ({
     id: m.id, ctx: m.context_length || m.context_window || m.max_context_length,
+    outCtx: m.top_provider?.max_completion_tokens || m.max_output_tokens || m.max_completion_tokens,
     vision: m.architecture ? (m.architecture.input_modalities || []).includes('image') : undefined,
     tools: m.supported_parameters ? m.supported_parameters.includes('tools') : undefined,
     free: m.pricing ? (Number(m.pricing.prompt) === 0 && Number(m.pricing.completion) === 0) : undefined,
@@ -85,14 +126,14 @@ async function fetchModelsRaw(p) {
   return list;
 }
 
-async function resolveModel(p, model, needTools) {
+async function resolveModel(p, model, needTools, task = 'backend') {
   if (model !== 'auto:free') return model;
   if (!p._free || Date.now() - p._freeAt > 3600e3) { p._free = await fetchModels(p); p._freeAt = Date.now(); }
   let pool = p._free.filter((m) => /:free$/.test(m.id) || m.free);
   if (needTools && pool.some((m) => m.tools)) pool = pool.filter((m) => m.tools);
-  pool.sort((a, b) => (b.ctx || 0) - (a.ctx || 0));
   if (!pool.length) throw new Error('OpenRouter: no free models found in /models');
-  p.modelMeta = { ...(p.modelMeta || {}), ...Object.fromEntries(pool.map((m) => [m.id, { vision: m.vision, ctx: m.ctx }])) };
+  p.modelMeta = { ...(p.modelMeta || {}), ...Object.fromEntries(pool.map((m) => [m.id, { vision: m.vision, ctx: m.ctx, outCtx: m.outCtx, tools: m.tools }])) };
+  pool.sort((a, b) => (modelFitness(p, b.id, task) - modelFitness(p, a.id, task)) || ((b.ctx || 0) - (a.ctx || 0)));
   return pool[0].id;
 }
 
@@ -184,46 +225,66 @@ function openaiSchema(s) {
 
 // ---------- streaming chat ----------
 /**
- * chat({ provider, model, messages, system, tools, signal, onDelta, json })
+ * chat({ provider, model, messages, system, tools, signal, onDelta, json, temperature, maxTokens, task })
  * messages: [{role, content, attachments?, tool_calls?, tool_call_id?, name?}]
  * tools: [{name, description, parameters}]
- * Returns { text, toolCalls: [{id, name, args, thoughtSignature?}], model }
+ * Returns { text, toolCalls: [{id, name, args, thoughtSignature?}], model, finishReason?, usage? }
  */
 export async function chat(opts) {
   const p = opts.provider;
   if (!hasKey(p)) { const e = new Error(`${p.name}: no API key set (Settings → Providers)`); e.code = 'nokey'; throw e; }
   if (p.useProxy && !getSettings().corsProxy) { const e = new Error(`${p.name}: needs a CORS proxy. Add your proxy URL in Settings → Network.`); e.code = 'noproxy'; e.status = 412; throw e; }
-  const model = await resolveModel(p, opts.model, !!opts.tools?.length);
+  const model = await resolveModel(p, opts.model, !!opts.tools?.length, opts.task);
   try {
     return p.kind === 'gemini' ? await geminiChat(p, model, opts) : await openaiChat(p, model, opts);
   } catch (e) {
+    if (e.headers) limits.noteRateHeaders(p, e.headers);
     if (e.name !== 'AbortError') e.message += corsHint(e);
     e.provider = p.id; e.model = model;
     throw e;
   }
 }
 
-async function openaiChat(p, model, { messages, system, tools, signal, onDelta, json, temperature }) {
+function normFinish(reason) {
+  if (!reason) return null;
+  const r = String(reason).toLowerCase();
+  if (r === 'length' || r === 'max_tokens' || r === 'max_output_tokens') return 'length';
+  return r;
+}
+
+async function openaiChat(p, model, { messages, system, tools, signal, onDelta, json, temperature, maxTokens }) {
   const body = { model, messages: toOpenAI(messages, system, supportsVision(p, model)), stream: true };
   if (tools?.length) { body.tools = tools.map((t) => ({ type: 'function', function: { name: t.name, description: (t.description || '').slice(0, 1000), parameters: openaiSchema(t.parameters) } })); body.tool_choice = 'auto'; }
   if (json && !tools?.length && p.jsonMode !== false) body.response_format = { type: 'json_object' };
   if (temperature != null) body.temperature = temperature;
+  const cap = p.modelMeta?.[model]?.outCtx;
+  if (maxTokens != null) body.max_tokens = cap ? Math.min(maxTokens, cap) : maxTokens;
   const headers = { 'Content-Type': 'application/json', ...(p.headers || {}) };
   if (p.secrets?.apiKey) headers.Authorization = `Bearer ${p.secrets.apiKey}`;
   if (p.id === 'kilo' && !p.secrets?.apiKey && p.secrets?.kilo) { const t = await kilo.accessToken(p); if (t) headers.Authorization = `Bearer ${t}`; }
   if (p.id === 'openrouter') { headers['HTTP-Referer'] = location.origin + location.pathname; headers['X-Title'] = 'Dado'; }
-  let res = await pfetch(`${p.baseUrl.replace(/\/+$/, '')}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(body), signal }, p.useProxy);
-  if (!res.ok && res.status === 400 && body.response_format) { // some providers reject json mode; retry without it
+  const url = `${p.baseUrl.replace(/\/+$/, '')}/chat/completions`;
+  let res = await pfetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal }, p.useProxy);
+  if (!res.ok && res.status === 400 && (body.response_format || body.max_tokens || body.temperature != null)) {
+    // Some providers reject json_object mode, custom temperature (reasoning models), or high max_tokens; retry stripped.
     delete body.response_format;
-    res = await pfetch(`${p.baseUrl.replace(/\/+$/, '')}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(body), signal }, p.useProxy);
+    delete body.max_tokens;
+    delete body.temperature;
+    res = await pfetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal }, p.useProxy);
   }
+  limits.noteRateHeaders(p, res.headers);
   if (!res.ok) throw await httpError(res, `${p.name} (${model})`);
   let text = '';
+  let finishReason = null;
+  let usage = null;
   const calls = [];
   const ctype = res.headers.get('content-type') || '';
   if (ctype.includes('application/json')) { // provider ignored stream:true
     const j = await res.json();
-    const msg = j.choices?.[0]?.message || {};
+    const ch = j.choices?.[0] || {};
+    const msg = ch.message || {};
+    finishReason = normFinish(ch.finish_reason);
+    if (j.usage) usage = { promptTokens: j.usage.prompt_tokens, completionTokens: j.usage.completion_tokens, totalTokens: j.usage.total_tokens };
     text = msg.content || '';
     if (text) onDelta?.(text, text);
     for (const c of msg.tool_calls || []) calls.push({ id: c.id, name: c.function.name, argStr: c.function.arguments });
@@ -232,7 +293,10 @@ async function openaiChat(p, model, { messages, system, tools, signal, onDelta, 
       if (ev.data === '[DONE]') break;
       let j; try { j = JSON.parse(ev.data); } catch { continue; }
       if (j.error) { const e = new Error(`${p.name} (${model}): ${j.error.message || JSON.stringify(j.error)}`); e.status = j.error.code; throw e; }
-      const d = j.choices?.[0]?.delta || {};
+      if (j.usage) usage = { promptTokens: j.usage.prompt_tokens, completionTokens: j.usage.completion_tokens, totalTokens: j.usage.total_tokens };
+      const ch = j.choices?.[0] || {};
+      if (ch.finish_reason) finishReason = normFinish(ch.finish_reason);
+      const d = ch.delta || {};
       if (d.content) { text += d.content; onDelta?.(d.content, text); }
       for (const tc of d.tool_calls || []) {
         const i = tc.index ?? calls.length;
@@ -244,32 +308,40 @@ async function openaiChat(p, model, { messages, system, tools, signal, onDelta, 
     }
   }
   const toolCalls = calls.filter(Boolean).map((c) => { let args = {}; try { args = c.argStr ? JSON.parse(c.argStr) : {}; } catch { args = { _raw: c.argStr }; } return { id: c.id, name: c.name, args }; });
-  return { text, toolCalls, model };
+  return { text, toolCalls, model, finishReason, usage };
 }
 
-async function geminiChat(p, model, { messages, system, tools, signal, onDelta, json, temperature }) {
+async function geminiChat(p, model, { messages, system, tools, signal, onDelta, json, temperature, maxTokens }) {
   const body = { contents: toGemini(messages) };
   if (system) body.systemInstruction = { parts: [{ text: system }] };
   if (tools?.length) body.tools = [{ functionDeclarations: tools.map((t) => { const d = { name: t.name, description: (t.description || '').slice(0, 1000) }; const ps = geminiSchema(t.parameters); if (ps && ps.properties) d.parameters = ps; return d; }) }];
   const gc = {};
   if (json && !tools?.length) gc.responseMimeType = 'application/json';
   if (temperature != null) gc.temperature = temperature;
+  const cap = p.modelMeta?.[model]?.outCtx;
+  if (maxTokens != null) gc.maxOutputTokens = cap ? Math.min(maxTokens, cap) : maxTokens;
   if (Object.keys(gc).length) body.generationConfig = gc;
   const url = `${p.baseUrl.replace(/\/+$/, '')}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
   const res = await pfetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': p.secrets.apiKey }, body: JSON.stringify(body), signal }, p.useProxy);
+  limits.noteRateHeaders(p, res.headers);
   if (!res.ok) throw await httpError(res, `${p.name} (${model})`);
   let text = '';
+  let finishReason = null;
+  let usage = null;
   const toolCalls = [];
   for await (const ev of sse(res, signal)) {
     let j; try { j = JSON.parse(ev.data); } catch { continue; }
     if (j.error) { const e = new Error(`${p.name} (${model}): ${j.error.message}`); e.status = j.error.code; throw e; }
     if (j.promptFeedback?.blockReason) throw new Error(`${p.name}: prompt blocked (${j.promptFeedback.blockReason})`);
-    for (const part of j.candidates?.[0]?.content?.parts || []) {
+    if (j.usageMetadata) usage = { promptTokens: j.usageMetadata.promptTokenCount, completionTokens: j.usageMetadata.candidatesTokenCount, totalTokens: j.usageMetadata.totalTokenCount };
+    const cand = j.candidates?.[0];
+    if (cand?.finishReason) finishReason = normFinish(cand.finishReason);
+    for (const part of cand?.content?.parts || []) {
       if (part.text && !part.thought) { text += part.text; onDelta?.(part.text, text); }
       if (part.functionCall) toolCalls.push({ id: uid(), name: part.functionCall.name, args: part.functionCall.args || {}, thoughtSignature: part.thoughtSignature });
     }
   }
-  return { text, toolCalls, model };
+  return { text, toolCalls, model, finishReason, usage };
 }
 
 // ---------- health probing ----------
@@ -279,7 +351,7 @@ export async function probeModel(p, model, timeoutMs = 25000) {
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   const t0 = performance.now();
   try {
-    const r = await chat({ provider: p, model, signal: ctl.signal, system: 'You are a helpful assistant.', messages: [{ role: 'user', content: 'Reply with the single word: pong' }] });
+    const r = await chat({ provider: p, model, signal: ctl.signal, maxTokens: 16, system: 'You are a helpful assistant.', messages: [{ role: 'user', content: 'Reply with the single word: pong' }] });
     if (!r.text || !r.text.trim()) return { ok: false, ms: Math.round(performance.now() - t0), error: 'empty reply' };
     return { ok: true, ms: Math.round(performance.now() - t0) };
   } catch (e) {
@@ -289,14 +361,14 @@ export async function probeModel(p, model, timeoutMs = 25000) {
 
 /**
  * Fetches a provider's chat models, probes each one, and keeps only the ones that answer right now.
- * Saves them as the provider's model list (fastest first) and records health per model.
+ * Ranks them by coding/reasoning capability (with response speed as tiebreaker) and records health per model.
  */
 export async function findWorkingModels(p, { onProgress, maxProbe = 40, concurrency = 3 } = {}) {
   if (!hasKey(p)) throw new Error(`${p.name}: no API key set`);
   let cands = await fetchModels(p);
   if (p.freeOnly) cands = cands.filter((m) => m.free || /:free$/.test(m.id));
-  // Prefer bigger context first so the cap keeps the useful ones (mainly for OpenRouter's long free list).
-  cands.sort((a, b) => (b.ctx || 0) - (a.ctx || 0));
+  // Prefer higher-capability & bigger-context models first so maxProbe tests the strongest models on OpenRouter/Kilo.
+  cands.sort((a, b) => (modelFitness(p, b.id, 'backend') - modelFitness(p, a.id, 'backend')) || ((b.ctx || 0) - (a.ctx || 0)));
   cands = cands.slice(0, maxProbe);
   const health = {}; const results = [];
   let i = 0, done = 0;
@@ -311,15 +383,16 @@ export async function findWorkingModels(p, { onProgress, maxProbe = 40, concurre
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, cands.length) }, worker));
-  results.sort((a, b) => a.ms - b.ms);
-  const updated = { ...p, models: results.map((m) => m.id), modelHealth: health, healthAt: Date.now(),
-    modelMeta: { ...(p.modelMeta || {}), ...Object.fromEntries(results.map((m) => [m.id, { vision: m.vision, ctx: m.ctx, tools: m.tools }])) } };
+  const modelMeta = { ...(p.modelMeta || {}), ...Object.fromEntries(results.map((m) => [m.id, { vision: m.vision, ctx: m.ctx, outCtx: m.outCtx, tools: m.tools }])) };
+  const draft = { ...p, modelHealth: health, modelMeta };
+  results.sort((a, b) => (modelFitness(draft, b.id, 'backend') - modelFitness(draft, a.id, 'backend')) || (a.ms - b.ms));
+  const updated = { ...draft, models: results.map((m) => m.id), healthAt: Date.now() };
   if (results.length) await saveProvider(updated);
   return { provider: updated, working: results, failed: Object.entries(health).filter(([, h]) => !h.ok).map(([id, h]) => ({ id, error: h.error })) };
 }
 
 /** Lightweight connectivity test used by Settings. */
 export async function testProvider(p, model) {
-  const r = await chat({ provider: p, model: model || p.models[0], messages: [{ role: 'user', content: 'Reply with the single word: pong' }] });
+  const r = await chat({ provider: p, model: model || p.models[0], maxTokens: 32, messages: [{ role: 'user', content: 'Reply with the single word: pong' }] });
   return r.text.trim().slice(0, 80) || '(empty reply)';
 }

@@ -320,10 +320,10 @@ async function renderProject(page, idParam) {
 
   async function save() { proj = await db.put('projects', proj); drawHeader(); drawTasks(); }
 
-  async function callModel(task, system, user, attachments, label) {
+  async function callModel(task, system, user, attachments, label, avoid = []) {
     let last = '';
     const r = await routedChat({
-      task, system, messages: [{ role: 'user', content: user, attachments }], signal: abort.signal, json: task === 'plan',
+      task, system, avoid, messages: [{ role: 'user', content: user, attachments }], signal: abort.signal, json: task === 'plan',
       onAttempt: ({ provider, model }) => log(`${label}: trying ${provider.name} · ${model}`, 'info'),
       onFallback: ({ provider, error }) => log(`${label}: ${provider.name} failed → fallback (${error.message.slice(0, 200)})`, 'err'),
       onDelta: (_d, full) => { if (full.length - last.length > 1500) { last = full; logEl.lastChild && (logEl.lastChild.dataset.chars = full.length); } },
@@ -372,16 +372,23 @@ async function renderProject(page, idParam) {
         const route = TASK_ROUTE[t.type] || 'frontend';
         const user = `App: ${proj.name}\nTarget: ${TARGETS[proj.target].label} (web code in "${tpl.webDir}")\nPlan summary: ${plan.summary}\nStack: ${plan.stack || TARGETS[proj.target].stack}\n\nOriginal request:\n${proj.prompt}\n\nYOUR TASK (${t.type}): ${t.title}\nFiles to write: ${(t.files || []).join(', ') || '(decide)'}\nInstructions: ${t.instructions}\n\nOther tasks in the plan (done by others):\n${plan.tasks.filter((x) => x !== t).map((x) => `- ${x.title}: ${(x.files || []).join(', ')}`).join('\n')}\n\n${filesContext(files, t.files || [])}`;
         try {
-          let r = await callModel(route, workerSystem(t.type) + skillsPrompt(skills) + lp, user, route === 'vision' ? atts : [], t.title);
-          let out = parseFileBlocks(r.text);
-          if (!Object.keys(out).length) {
-            await mem.recordError({ run_id: runId, project_id: id, phase: 'model', message: `${r.providerName} · ${r.model} returned no files in the FILE format`, fixed: false });
-            await persistLog(`${t.title}: no files in the reply, asking again with the format spelled out…`, 'err');
-            r = await callModel(route, workerSystem(t.type) + skillsPrompt(skills) + lp, user + `\n\nIMPORTANT: your previous reply contained no files. Reply ONLY with files in the exact "=== FILE: path ===" ... "=== END FILE ===" format.`, route === 'vision' ? atts : [], t.title + ' (retry)');
-            out = parseFileBlocks(r.text);
+          const avoid = [];
+          let r = null, out = {}, lastErr = null;
+          for (let attempt = 1; attempt <= 3 && !Object.keys(out).length; attempt++) {
+            if (abort.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+            const extra = attempt > 1 ? `\n\nIMPORTANT: reply ONLY with complete files in the exact "=== FILE: path ===" ... "=== END FILE ===" format. Write real, working code for this task (not placeholders).` : '';
+            try {
+              r = await callModel(route, workerSystem(t.type) + skillsPrompt(skills) + lp, user + extra, route === 'vision' ? atts : [], t.title + (attempt > 1 ? ` (try ${attempt})` : ''), avoid);
+              out = parseFileBlocks(r.text);
+              if (!Object.keys(out).length) {
+                avoid.push([r.provider, r.model]);
+                await mem.recordError({ run_id: runId, project_id: id, phase: 'model', message: `${r.providerName} · ${r.model} returned no files in the FILE format`, fixed: false });
+                await persistLog(`${t.title}: ${r.providerName} · ${r.model} sent no files, trying another model…`, 'err');
+              }
+            } catch (e) { if (e.name === 'AbortError') throw e; lastErr = e; await persistLog(`${t.title}: ${e.message.slice(0, 300)}`, 'err'); if (/All models failed/.test(e.message)) break; }
           }
           const n = Object.keys(out).length;
-          if (!n) throw new Error('Model returned no files in the expected format');
+          if (!n) throw lastErr || new Error('No model returned files in the expected format');
           await writeFiles(id, out);
           t.status = 'done'; t.by = `${r.providerName} · ${r.model}`;
           await persistLog(`${t.title}: wrote ${n} file(s): ${Object.keys(out).join(', ')}`, 'ok');
@@ -391,6 +398,8 @@ async function renderProject(page, idParam) {
         }
         await save(); await drawTree();
       }
+
+      await ensureAppCode({ tpl, plan, skills, lp, runId });
 
       if (proj.review !== false) {
         await persistLog('Review & debug pass…', 'info');
@@ -447,6 +456,37 @@ async function renderProject(page, idParam) {
     if (proj.status === 'done' && isMobileTarget(proj.target)) shipApp({ auto: true });
   }
 
+  /** Paths whose content is still exactly the starter template (i.e. no model wrote them). */
+  async function starterOnly() {
+    const { files } = await loadFiles(id);
+    const tpl = starter(proj.target, proj.name).files;
+    const webDir = TARGETS[proj.target]?.webDir || '.';
+    const inWeb = (p) => webDir === '.' ? !p.includes('/') : p.startsWith(webDir + '/');
+    const webFiles = Object.keys(files).filter((p) => inWeb(p) && /\.(html?|m?js|css)$/i.test(p));
+    const changed = webFiles.filter((p) => files[p] !== tpl[p]);
+    return { files, webDir, empty: !changed.length, indexIsStarter: files[(webDir === '.' ? '' : webDir + '/') + 'index.html'] === tpl[(webDir === '.' ? '' : webDir + '/') + 'index.html'] };
+  }
+
+  /** If the task models left the app as the empty starter, write the whole app in one call (different models first). */
+  async function ensureAppCode({ tpl, plan, skills, lp, runId }) {
+    const st = await starterOnly();
+    if (!st.empty && !st.indexIsStarter) return;
+    await persistLog(st.empty ? 'No app code was written yet, so one model is writing the whole app…' : 'index.html is still the blank starter, writing the real screens…', 'err');
+    const dir = tpl.webDir === '.' ? '' : tpl.webDir + '/';
+    const user = `App: ${proj.name}\nTarget: ${TARGETS[proj.target].label}. ALL web code goes in "${dir || 'the repo root'}" (${dir}index.html is the entry page).\nPlan summary: ${plan.summary}\n\nOriginal request:\n${proj.prompt}\n\nWrite the COMPLETE, working app now: ${dir}index.html with the real UI (not a placeholder), ${dir}styles.css and ${dir}app.js (plus any other files it needs, all inside "${dir || './'}"). Every screen and feature from the request must exist and work. Use only relative paths and no build step.\n\n${filesContext(st.files, [dir + 'index.html', dir + 'app.js', dir + 'styles.css'])}`;
+    const avoid = [];
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const r = await callModel('frontend', workerSystem('frontend') + skillsPrompt(skills) + lp, user, [], 'Whole app' + (attempt > 1 ? ` (try ${attempt})` : ''), avoid);
+        const out = parseFileBlocks(r.text);
+        if (Object.keys(out).length) { await writeFiles(id, out); await persistLog(`Whole app: wrote ${Object.keys(out).join(', ')}`, 'ok'); await drawTree(); return; }
+        avoid.push([r.provider, r.model]);
+      } catch (e) { if (e.name === 'AbortError') throw e; await persistLog('Whole app: ' + e.message.slice(0, 300), 'err'); if (/All models failed/.test(e.message)) break; }
+    }
+    await mem.recordError({ run_id: runId, project_id: id, phase: 'model', message: 'No model wrote the app code (project is still the blank starter)', fixed: false });
+    throw new Error('The models did not write any app code, so the app would be a blank screen. Check Settings → Providers (keys / "Find working models"), then tap Rebuild.');
+  }
+
   /** iOS/Android projects always carry the workflow that builds an installable APK / IPA. */
   async function ensureCi() {
     if (!isMobileTarget(proj.target)) return {};
@@ -460,6 +500,15 @@ async function renderProject(page, idParam) {
   /** Pushes the project and runs GitHub Actions to produce the APK / IPA, then shows the downloads. */
   async function shipApp({ auto = false, pushed = null, token = null } = {}) {
     if (watching) return;
+    if (!pushed?.sha || pushed?.changed === false) {
+      const st = await starterOnly();
+      if (st.empty || st.indexIsStarter) {
+        proj.ci = { status: 'error', error: 'This project has no app code yet (only the blank starter), so the APK/IPA would just be a title and an empty screen. Tap Rebuild first.' };
+        await persistLog('Not building the APK/IPA: the app code is missing (blank starter). Rebuild first.', 'err'); await save(); drawCi();
+        return;
+      }
+      if (!auto && proj.status !== 'done' && !(await confirmDialog('Build anyway?', 'The last build had errors, so the app may not work. Build the APK/IPA anyway?', 'Build'))) return;
+    }
     token = token || await findGithubToken();
     if (!token) {
       proj.ci = { status: 'needs_github' }; await save(); drawCi();

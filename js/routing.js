@@ -112,6 +112,8 @@ export async function routedChat(opts) {
     candidates = candidates.filter(([pid, m]) => isChatModel(m));
     const fresh = candidates.filter(([pid, m]) => !cooling(pid, m));
     if (fresh.length) candidates = [...fresh, ...candidates.filter((c) => !fresh.includes(c))];
+    // Models that just let this caller down (e.g. replied without any files) go last.
+    if (opts.avoid?.length) { const bad = new Set(opts.avoid.map(([pid, m]) => pid + '|' + m)); const ok = candidates.filter(([pid, m]) => !bad.has(pid + '|' + m)); if (ok.length) candidates = [...ok, ...candidates.filter((c) => !ok.includes(c))]; }
     const wantsVision = opts.messages.some((m) => (m.attachments || []).some((a) => a.kind === 'image'));
     if (wantsVision) {
       const v = candidates.filter(([pid, m]) => byId[pid] && supportsVision(byId[pid], m));

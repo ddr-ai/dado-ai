@@ -108,7 +108,12 @@ function providerCard(p, redraw) {
     catch (e) { out.textContent = '❌ ' + e.message; out.style.color = 'var(--err)'; }
   } }, 'Test');
   return h('details.card', { open: !hasKey(p) && p.enabled && p.builtin && ['gemini', 'cerebras', 'groq', 'openrouter'].includes(p.id) ? false : undefined },
-    h('summary.row', { style: { cursor: 'pointer', listStyle: 'none' } }, h('strong.grow', p.name), h('span.pill' + (hasKey(p) ? '.ok' : ''), hasKey(p) ? 'key set' : 'no key'), h('span.pill', p.enabled ? 'enabled' : 'off')),
+    h('summary.row', { style: { cursor: 'pointer', listStyle: 'none' } }, h('strong.grow', p.name), h('span.pill' + (hasKey(p) ? '.ok' : ''), hasKey(p) ? (p.noKey && !p.secrets?.apiKey ? 'no key needed' : 'key set') : 'no key'), h('span.pill', p.enabled ? 'enabled' : 'off')),
+    p.id === 'kilo' ? h('div.row', { style: { gap: '8px', margin: '6px 0' } },
+      h('span.pill' + (p.secrets?.kilo ? '.ok' : ''), p.secrets?.kilo ? 'Signed in with Kilo' : 'Free, no account'),
+      p.secrets?.kilo
+        ? h('button.btn.sm.ghost', { onclick: async () => { const { signOut } = await import('../kilo.js'); await signOut(); invalidate(); toast('Signed out of Kilo', 'ok'); redraw(); } }, 'Sign out')
+        : h('button.btn.sm.primary', { onclick: async () => { try { const { signIn } = await import('../kilo.js'); await signIn(); invalidate(); toast('Signed in to Kilo Code', 'ok'); redraw(); } catch (e) { toast(e.message, 'err', 9000); } } }, 'Sign in with Kilo')) : null,
     p.note ? h('p.small.muted', p.note, ' ', p.keyUrl ? h('a', { href: p.keyUrl, target: '_blank', rel: 'noopener' }, 'Get a free key →') : null) : null,
     (() => { const u = limits.usage(p); return u ? h('p.small.muted', `Limits: ${u.rpm} requests/min, ${u.tpd.toLocaleString()} tokens/day. Used today: ~${u.tokens.toLocaleString()} tokens.`) : null; })(),
     p.useProxy && !getSettings().corsProxy ? h('p.small', { style: { color: 'var(--err)' } }, 'Needs a CORS proxy URL in Settings → Network before it can answer.') : null,

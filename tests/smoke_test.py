@@ -2,7 +2,7 @@
 plus tests/mock_server.py as a stand-in OpenAI-compatible provider and MCP server.
 Run from the project root:  python3 tests/smoke_test.py
 """
-import os, sys, subprocess, time, zipfile, io, json, shutil, tempfile
+import json, os, sys, subprocess, time, zipfile, io, json, shutil, tempfile
 from playwright.sync_api import sync_playwright
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -27,6 +27,24 @@ def main():
             ctx = browser.new_context(viewport={"width": 1280, "height": 860}, accept_downloads=True)
             ctx.add_init_script("try { if (!localStorage.getItem('dado.supabase')) localStorage.setItem('dado.supabase', 'off'); } catch {}")  # local-only for tests
             page = ctx.new_page()
+            # Kilo Code gateway mock: the planner request gets the mock plan plus a design; anything else is "busy".
+            kilo_calls = []
+            def kilo_route(route):
+                req = route.request
+                if req.url.endswith("/models"):
+                    return route.fulfill(status=200, headers={"access-control-allow-origin": "*", "content-type": "application/json"}, body='{"data":[{"id":"kilo-auto/free","name":"Auto Free"}]}')
+                if req.method == "OPTIONS":
+                    return route.fulfill(status=204, headers={"access-control-allow-origin": "*", "access-control-allow-headers": "*", "access-control-allow-methods": "POST, GET, OPTIONS"})
+                body = json.loads(req.post_data or "{}")
+                system = " ".join(m.get("content") if isinstance(m.get("content"), str) else "" for m in body.get("messages", []) if m.get("role") == "system")
+                kilo_calls.append(body.get("model"))
+                if "lead architect" in system and '"design"' in system:
+                    import importlib.util
+                    spec = importlib.util.spec_from_file_location("mock_server", os.path.join(ROOT, "tests", "mock_server.py")); ms = importlib.util.module_from_spec(spec); spec.loader.exec_module(ms)
+                    plan = dict(ms.PLAN); plan["design"] = {"style": "Bold minimal", "colors": {"background": "#101014", "primary": "#7c5cff"}, "typography": "System UI", "layout": "Single screen", "screens": [{"name": "Counter", "purpose": "Count taps", "layout": "Big number centred", "components": ["count", "plus button"], "ids": ["count", "inc"]}], "components": [{"name": "Plus button", "description": "Round", "states": ["idle", "pressed"]}], "data": "localStorage", "interactions": "Tap to increment"}
+                    return route.fulfill(status=200, headers={"access-control-allow-origin": "*", "content-type": "application/json"}, body=json.dumps({"choices": [{"message": {"role": "assistant", "content": json.dumps(plan)}}]}))
+                return route.fulfill(status=503, headers={"access-control-allow-origin": "*", "content-type": "application/json"}, body='{"error":{"message":"busy"}}')
+            ctx.route("https://ai-gateway.kilo.ai/**", kilo_route)
             page.on("console", lambda m: errors.append(f"console.{m.type}: {m.text}") if m.type == "error" else None)
             page.on("pageerror", lambda e: None if "formatCount" in str(e) else errors.append(f"pageerror: {e}"))  # the mock build has a deliberate bug the builder must fix
             page.goto(base, wait_until="networkidle")
@@ -157,6 +175,7 @@ def main():
             logtxt = page.locator(".log").inner_text()
             print("BUILD LOG:\n" + logtxt[-2500:])
             ok("builder finds errors, fixes them and confirms the fix", "Missing file" in logtxt and "fixed and confirmed" in logtxt and page.locator(".tree .node[data-path='helpers.js']").count() == 1)
+            ok("Kilo Code plans and designs; builder builds from it (DESIGN.md)", "Kilo Code planned" in logtxt and "designed 1 screen" in logtxt and page.locator(".tree .node[data-path='DESIGN.md']").count() == 1, str(kilo_calls[:3]))
             ok("builder learns a lesson and stores it in its own database", "learned 1 lesson" in logtxt and page.evaluate("async () => (await (await import('./js/builder-memory.js')).list('lessons')).length") >= 1)
             with page.expect_download() as dl:
                 page.click("button:has-text('Export ZIP')")
@@ -288,7 +307,7 @@ def main():
     finally:
         srv.terminate(); mock.terminate(); shutil.rmtree(site, ignore_errors=True)
 
-    benign = [e for e in errors if "429" in e or "401" in e or "Failed to load resource" in e]
+    benign = [e for e in errors if "429" in e or "401" in e or "503" in e or "Failed to load resource" in e]
     real = [e for e in errors if e not in benign]
     ok("no unexpected console errors", not real, "; ".join(real)[:800])
     if benign: print("expected network errors (429 fallback test etc.):", len(benign))

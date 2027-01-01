@@ -83,7 +83,7 @@ export async function copyText(text) {
 // ---------- app settings (localStorage only: never synced) ----------
 const SKEY = 'dado.settings';
 export const DEFAULT_PROXY = 'https://dado-proxy.ddr-ai.workers.dev';
-const DEFAULTS = { corsProxy: DEFAULT_PROXY, proxyAll: false, killSwitch: false, chatModel: 'auto', maxToolSteps: 8, theme: 'dark', autoReview: true };
+const DEFAULTS = { corsProxy: DEFAULT_PROXY, proxyAll: false, killSwitch: false, chatModel: 'auto', maxToolSteps: 8, theme: 'dark', autoReview: true, kiloPlan: true, kiloModel: 'kilo-auto/free' };
 export function getSettings() {
   try { const s = { ...DEFAULTS, ...JSON.parse(localStorage.getItem(SKEY) || '{}') }; if (!s.corsProxy) s.corsProxy = DEFAULT_PROXY; return s; } catch { return { ...DEFAULTS }; }
 }

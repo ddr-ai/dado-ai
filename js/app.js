@@ -165,6 +165,7 @@ async function finishSignIn() {
   try {
     const { resumeSignIn } = await import('./tools.js');
     const c = await resumeSignIn();
+    if (c?.kilo) { toast('Signed in to Kilo Code: the builder now plans and designs with your Kilo account', 'ok'); route(); return; }
     if (c) { toast(`Signed in to ${c.name}: ${(c.tools || []).length} tools ready`, 'ok'); if (/connectors/.test(location.hash)) route(); }
   } catch (e) { toast(e.message, 'err', 9000); if (/connectors/.test(location.hash)) route(); }
 }

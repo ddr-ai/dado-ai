@@ -1,0 +1,9 @@
+{
+  "client_id": "https://ddr-ai.github.io/dado-ai/kilo-client.json",
+  "client_name": "Dado",
+  "client_uri": "https://ddr-ai.github.io/dado-ai/",
+  "redirect_uris": ["https://ddr-ai.github.io/dado-ai/oauth-callback.html"],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none"
+}

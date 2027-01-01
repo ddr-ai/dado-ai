@@ -1,12 +1,12 @@
 // Dado service worker: offline app shell; CDN modules cached; every API call network-only.
-const VERSION = 'dado-v16';
+const VERSION = 'dado-v17';
 const SHELL = [
   './', './index.html', './oauth-callback.html', './manifest.webmanifest', './css/app.css',
   './icons/icon-192.png', './icons/icon-512.png', './icons/maskable-512.png', './icons/apple-touch-icon.png', './icons/menu-logo.png',
   './js/app.js', './js/util.js', './js/db.js', './js/vault.js', './js/markdown.js', './js/providers.js', './js/limits.js', './js/catalog.js', './js/builtins.js',
   './js/routing.js', './js/tools.js', './js/mcp.js', './js/oauth.js', './js/skills.js', './js/templates.js',
   './js/github.js', './js/supabase.js', './js/schema.js', './js/zip.js',
-  './js/builder-memory.js', './js/builder-check.js', './js/github-access.js',
+  './js/builder-memory.js', './js/builder-check.js', './js/github-access.js', './js/kilo.js',
   './js/views/chat.js', './js/views/builder.js', './js/views/connectors.js', './js/views/skills.js', './js/views/settings.js',
 ];
 // Library CDNs whose immutable, versioned files are safe to cache for offline use.

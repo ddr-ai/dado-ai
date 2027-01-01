@@ -112,6 +112,7 @@ export async function resumeSignIn() {
     if (e.ctx?.connectorId) { const c = await db.get('connectors', e.ctx.connectorId); if (c) { c.status = 'auth'; c.lastError = e.message; await saveConnector(c); } }
     throw e;
   }
+  if (r?.ctx?.kilo) { const { storeTokens } = await import('./kilo.js'); await storeTokens(r.tokens); return { name: 'Kilo Code', kilo: true, tools: [] }; }
   if (!r?.ctx?.connectorId) return null;
   let conn = await db.get('connectors', r.ctx.connectorId);
   if (!conn) throw new Error('The connector you signed in to was removed.');

@@ -1,5 +1,6 @@
 // LLM provider registry and streaming adapters (OpenAI-compatible + native Gemini). All calls go straight from the browser.
 import * as db from './db.js';
+import * as kilo from './kilo.js';
 import { pfetch, httpError, sse, uid, corsHint, getSettings } from './util.js';
 
 export const DEFAULT_PROVIDERS = [
@@ -19,6 +20,9 @@ export const DEFAULT_PROVIDERS = [
     models: ['vaaya/free', 'openai/gpt-oss-120b:free', 'deepseek/deepseek-v4.1-flash:free', 'google/gemma-4-26b-a4b-it:free', 'openai/gpt-oss-20b:free'],
     visionModels: '', enabled: true, builtin: true, freeOnly: true, useProxy: true, limits: { rpm: 30, tpd: 200000 },
     keyUrl: 'https://vaaya.ai/free-llm-api/key', note: 'Free: 200,000 tokens/day, 30 requests/min, no card (GitHub sign-in). Its API sends no CORS headers, so it goes through your CORS proxy (Settings → Network).' },
+  { id: 'kilo', name: 'Kilo Code', kind: 'openai', baseUrl: 'https://ai-gateway.kilo.ai/api/v1',
+    models: ['kilo-auto/free'], visionModels: '', enabled: true, builtin: true, noKey: true,
+    keyUrl: 'https://app.kilo.ai/profile', note: 'Kilo Code\'s AI Gateway. "kilo-auto/free" works with no account (rate-limited, prompts may be logged). Sign in with Kilo to use your Kilo account\'s models and credits. Dado\'s builder uses it for planning and design.' },
   { id: 'mistral', name: 'Mistral', kind: 'openai', baseUrl: 'https://api.mistral.ai/v1',
     models: ['mistral-small-latest', 'codestral-latest'], visionModels: 'pixtral|small|medium', enabled: false, builtin: true,
     keyUrl: 'https://console.mistral.ai/api-keys', note: 'Optional. Free "Experiment" plan.' },
@@ -206,6 +210,7 @@ async function openaiChat(p, model, { messages, system, tools, signal, onDelta, 
   if (temperature != null) body.temperature = temperature;
   const headers = { 'Content-Type': 'application/json', ...(p.headers || {}) };
   if (p.secrets?.apiKey) headers.Authorization = `Bearer ${p.secrets.apiKey}`;
+  if (p.id === 'kilo' && !p.secrets?.apiKey && p.secrets?.kilo) { const t = await kilo.accessToken(p); if (t) headers.Authorization = `Bearer ${t}`; }
   if (p.id === 'openrouter') { headers['HTTP-Referer'] = location.origin + location.pathname; headers['X-Title'] = 'Dado'; }
   let res = await pfetch(`${p.baseUrl.replace(/\/+$/, '')}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(body), signal }, p.useProxy);
   if (!res.ok && res.status === 400 && body.response_format) { // some providers reject json mode; retry without it

@@ -1,6 +1,8 @@
 // Builder: a planner model splits a build request into typed tasks; each task is routed to the model set for its type.
 import * as db from '../db.js';
-import { h, toast, copyText, promptDialog, slug, confirmDialog } from '../util.js';
+import { h, toast, copyText, promptDialog, slug, confirmDialog, getSettings, setSettings } from '../util.js';
+import * as kilo from '../kilo.js';
+import { getProvider } from '../providers.js';
 import { renderMarkdown } from '../markdown.js';
 import { routedChat, getRoutes } from '../routing.js';
 import { TARGETS, starter, ensureNativeBuild, isMobileTarget, mobilePlatforms } from '../templates.js';
@@ -48,7 +50,10 @@ const FILE_FORMAT = `Output every file you create or change in full (never parti
 === END FILE ===
 Do not wrap the content in markdown fences. After the files, add at most 3 short lines of notes.`;
 
-function plannerSystem() {
+const DESIGN_SPEC = `
+- Also design the app (you are the product designer too). Add "design" to the JSON: {"style": string (visual direction), "colors": {"background","surface","text","muted","primary","accent","error"} as hex, "typography": string, "layout": string (navigation pattern, responsive/mobile behaviour, safe areas), "screens": [{"name", "purpose", "layout": string, "components": [string], "ids": [element IDs the code must use]}], "components": [{"name", "description", "states": [string]}], "data": string (models/storage), "interactions": string (flows, empty/loading/error states)}.
+- Every screen and feature in the request must appear in the design, and every task's instructions must say which screens/components it implements.`;
+function plannerSystem(withDesign = false) {
   const targets = Object.entries(TARGETS).map(([k, v]) => `- "${k}": ${v.stack}. Web code goes in "${v.webDir === '.' ? 'the repo root' : v.webDir + '/'}"`).join('\n');
   return `You are Dado's lead architect. Break an app build request into a short plan of concrete tasks for other models.
 Targets and their starter template (already provided: package.json/config files, CI workflow in .github/workflows, BUILDING.md, a minimal web app):
@@ -58,8 +63,13 @@ Rules:
 - 2 to 7 tasks. "frontend" = UI/HTML/CSS/view code; "backend" = app logic, data, storage, APIs, native config; "docs" = README.md; "vision" = only when the request includes images to analyze.
 - Keep it buildable as static files with no bundler (ES modules, CDN imports allowed). Put web files in the target's web folder.
 - Do not plan CI workflow files; they exist. Always end with one "docs" task for README.md.
-- Each task's instructions must be specific enough to implement without seeing the others (name shared element IDs, function names, data shapes).`;
+- Each task's instructions must be specific enough to implement without seeing the others (name shared element IDs, function names, data shapes).${withDesign ? DESIGN_SPEC : ''}`;
 }
+function designMarkdown(name, d) {
+  const li = (a) => (a || []).map((x) => '- ' + (typeof x === 'string' ? x : JSON.stringify(x))).join('\n');
+  return `# ${name}: design (planned by Kilo Code)\n\n**Style:** ${d.style || ''}\n\n**Colors:** ${Object.entries(d.colors || {}).map(([k, v]) => `${k} ${v}`).join(', ')}\n\n**Typography:** ${d.typography || ''}\n\n**Layout:** ${d.layout || ''}\n\n## Screens\n${(d.screens || []).map((sc) => `### ${sc.name}\n${sc.purpose || ''}\n\nLayout: ${sc.layout || ''}\n\nComponents:\n${li(sc.components)}\n\nElement IDs: ${(sc.ids || []).join(', ')}`).join('\n\n')}\n\n## Components\n${(d.components || []).map((c) => `- **${c.name}**: ${c.description || ''}${c.states?.length ? ` (states: ${c.states.join(', ')})` : ''}`).join('\n')}\n\n## Data\n${d.data || ''}\n\n## Interactions\n${d.interactions || ''}\n`;
+}
+const designPrompt = (d) => d ? `\n\nDESIGN SPEC (planned by Kilo Code, also saved as DESIGN.md). Follow it exactly: screens, layout, colors, typography, components, states and element IDs:\n${JSON.stringify(d).slice(0, 12000)}` : '';
 const workerSystem = (type) => `You are Dado's ${type === 'frontend' ? 'senior frontend engineer' : type === 'backend' ? 'senior software engineer' : type === 'docs' ? 'technical writer' : 'engineer'}. Write complete, working, production-quality code that runs without a build step. Keep files consistent with the existing project files you are shown.\n${FILE_FORMAT}`;
 const reviewSystem = `You are Dado's code reviewer and debugger. Find real bugs: broken references between files, wrong paths, missing files, syntax errors, logic errors, and anything that would stop the app from running. Fix them.
 If everything is fine, reply exactly "LGTM". Otherwise output only the fixed files.
@@ -103,13 +113,14 @@ async function renderHome(page) {
   const target = h('select', h('option', { value: 'auto' }, 'Let the planner choose'), ...Object.entries(TARGETS).map(([k, v]) => h('option', { value: k }, v.label)));
   const desc = h('textarea', { rows: 6, placeholder: 'Describe the app: what it does, screens, data, style. e.g. "An offline gym log PWA with workouts, sets/reps, PR charts and a rest timer."' });
   const review = h('input', { type: 'checkbox', checked: true });
+  const useKilo = h('input', { type: 'checkbox', checked: getSettings().kiloPlan !== false, onchange: () => setSettings({ kiloPlan: useKilo.checked }) });
   const files = [];
   const chips = h('div');
   const fileIn = h('input', { type: 'file', multiple: true, hidden: true, onchange: async () => { for (const f of fileIn.files) files.push(await fileToAttachment(f)); fileIn.value = ''; drawChips(); } });
   const drawChips = () => { chips.innerHTML = ''; files.forEach((a) => chips.append(attachmentChip(a, () => { files.splice(files.indexOf(a), 1); drawChips(); }))); };
   const go = h('button.btn.primary', { onclick: async () => {
     if (!desc.value.trim()) return toast('Describe what to build', 'err');
-    const p = await db.put('projects', { name: name.value.trim() || 'Untitled app', target: target.value, prompt: desc.value.trim(), attachments: files, review: review.checked, status: 'queued', log: [] });
+    const p = await db.put('projects', { name: name.value.trim() || 'Untitled app', target: target.value, prompt: desc.value.trim(), attachments: files, review: review.checked, kilo: useKilo.checked, status: 'queued', log: [] });
     location.hash = `#/builder/${p.id}?run=1`;
   } }, '🛠️ Plan & build');
 
@@ -122,9 +133,10 @@ async function renderHome(page) {
       h('label.f', h('span', 'What should Dado build?'), desc),
       chips,
       h('div.row', h('button.btn.sm', { onclick: () => fileIn.click() }, '📎 Attach mockups / files'), fileIn,
-        h('label.switch', review, h('span.small', 'Review & debug pass')), h('div.grow'), go),
+        h('label.switch', review, h('span.small', 'Review & debug pass')), h('label.switch', useKilo, h('span.small', 'Plan & design with Kilo Code')), h('div.grow'), go),
       h('div.row.small', { style: { marginTop: '10px' } }, h('span.muted', 'Routing:'), ...routeSummary, h('a', { href: '#/settings' }, 'edit')),
       h('p.small.muted', 'Native targets (Android, iOS, desktop) get a GitHub Actions workflow; binaries are built by CI after you push, not in the browser.')),
+    kiloCard(),
     githubCard(),
     memoryCard(),
     h('h2', 'Projects'),
@@ -133,6 +145,29 @@ async function renderHome(page) {
       h('div.small.muted', (TARGETS[p.target]?.label || p.target) + ' · ' + new Date(p.updated_at).toLocaleString()),
       h('div.small', { style: { marginTop: '6px', color: 'var(--muted)' } }, (p.prompt || '').slice(0, 120))))) : h('div.empty', 'No projects yet.'),
   );
+}
+
+function kiloCard() {
+  const card = h('div.card', { id: 'kiloCard' });
+  const draw = async () => {
+    const p = await getProvider('kilo');
+    const s = getSettings();
+    const inn = !!p?.secrets?.kilo;
+    const model = h('input', { type: 'text', value: s.kiloModel || kilo.FREE_MODEL, list: 'kiloModels', placeholder: kilo.FREE_MODEL, onchange: () => setSettings({ kiloModel: model.value.trim() || kilo.FREE_MODEL }) });
+    const dl = h('datalist', { id: 'kiloModels' });
+    card.innerHTML = '';
+    card.append(
+      h('div.row', h('strong.grow', '🟣 Kilo Code: planning & design'), h('span.pill' + (inn ? '.ok' : ''), inn ? 'Signed in' : 'Free models, no account')),
+      h('p.small.muted', 'Kilo Code plans the project and designs every screen (layout, colors, components, element IDs). Dado\'s builder then writes the app from that plan and design, and saves it as DESIGN.md in the project.'),
+      h('label.f', h('span', 'Kilo model for planning & design'), model), dl,
+      h('div.row', { style: { gap: '8px' } },
+        inn ? h('button.btn.sm.ghost', { onclick: async () => { await kilo.signOut(); toast('Signed out of Kilo', 'ok'); draw(); } }, 'Sign out')
+          : h('button.btn.sm.primary', { onclick: async () => { try { await kilo.signIn(); toast('Signed in to Kilo Code', 'ok'); draw(); } catch (e) { toast(e.message, 'err', 9000); } } }, 'Sign in with Kilo'),
+        h('span.small.muted', inn ? 'Uses your Kilo account\'s models and credits.' : 'Optional: sign in to use your Kilo account\'s models.')));
+    fetch(kilo.GATEWAY + '/models').then((r) => r.json()).then((j) => { for (const m of (j.data || []).slice(0, 500)) dl.append(h('option', { value: m.id }, m.name || m.id)); }).catch(() => {});
+  };
+  draw();
+  return card;
 }
 
 function githubCard() {
@@ -320,6 +355,31 @@ async function renderProject(page, idParam) {
 
   async function save() { proj = await db.put('projects', proj); drawHeader(); drawTasks(); }
 
+  /** Kilo Code plans the tasks and designs the app. Returns the plan, or null to fall back to Dado's own planner. */
+  async function kiloPlan(planReq, skills, lp) {
+    const p = await getProvider('kilo');
+    if (!p || !p.enabled) return null;
+    const signed = kilo.signedIn(p);
+    let model = getSettings().kiloModel || kilo.FREE_MODEL;
+    if (!signed && !/(:free|\/free|-free)$/.test(model)) model = kilo.FREE_MODEL; // paid models need a Kilo sign-in
+    for (const m of [...new Set([model, kilo.FREE_MODEL])]) {
+      try {
+        await persistLog(`Kilo Code is planning & designing (${m})…`, 'info');
+        const r = await routedChat({ explicit: { provider: 'kilo', model: m }, system: plannerSystem(true) + skillsPrompt(skills) + lp, messages: [{ role: 'user', content: planReq }], json: true, signal: abort.signal });
+        const plan = parseJsonLoose(r.text);
+        if (!Array.isArray(plan.tasks) || !plan.tasks.length) throw new Error('no tasks in the plan');
+        plan.by = `Kilo Code · ${m}`;
+        await persistLog(`Kilo Code planned ${plan.tasks.length} tasks${plan.design ? ` and designed ${(plan.design.screens || []).length} screen(s)` : ''}`, 'ok');
+        return plan;
+      } catch (e) {
+        if (e.name === 'AbortError') throw e;
+        await persistLog(`Kilo Code (${m}) failed: ${String(e.message).slice(0, 240)}`, 'err');
+      }
+    }
+    await persistLog('Falling back to Dado\'s own planner', 'info');
+    return null;
+  }
+
   async function callModel(task, system, user, attachments, label, avoid = []) {
     let last = '';
     const r = await routedChat({
@@ -345,12 +405,16 @@ async function renderProject(page, idParam) {
       const used = await mem.relevant({ text: proj.prompt, target: proj.target === 'auto' ? undefined : proj.target, limit: 10 });
       const lp = mem.lessonsPrompt(used);
       if (used.length) await persistLog(`Using ${used.length} lesson(s) from builder memory`, 'info');
-      await persistLog(`Planning with the "${hasImages ? 'vision' : 'plan'}" route…`, 'info');
       const planReq = `Build request:\n${proj.prompt}\n\nProject name: ${proj.name}\nRequested target: ${proj.target === 'auto' ? 'choose the best one' : proj.target}`;
-      const pr = await callModel(hasImages ? 'vision' : (planReq.length > 60000 ? 'longctx' : 'plan'), plannerSystem() + skillsPrompt(skills) + lp, planReq, atts, 'plan');
-      let plan;
-      try { plan = parseJsonLoose(pr.text); } catch (e) { throw new Error('Planner did not return valid JSON: ' + pr.text.slice(0, 300)); }
+      let plan = null;
+      if (proj.kilo !== false && !hasImages) plan = await kiloPlan(planReq, skills, lp);
+      if (!plan) {
+        await persistLog(`Planning with the "${hasImages ? 'vision' : 'plan'}" route…`, 'info');
+        const pr = await callModel(hasImages ? 'vision' : (planReq.length > 60000 ? 'longctx' : 'plan'), plannerSystem(true) + skillsPrompt(skills) + lp, planReq, atts, 'plan');
+        try { plan = parseJsonLoose(pr.text); } catch (e) { throw new Error('Planner did not return valid JSON: ' + pr.text.slice(0, 300)); }
+      }
       if (!Array.isArray(plan.tasks) || !plan.tasks.length) throw new Error('Planner returned no tasks');
+      proj.design = plan.design && typeof plan.design === 'object' ? plan.design : null;
       if (proj.target === 'auto') proj.target = TARGETS[plan.target] ? plan.target : 'pwa';
       if (plan.name && proj.name === 'Untitled app') proj.name = plan.name;
       plan.tasks = plan.tasks.slice(0, 8).map((t, i) => ({ ...t, id: t.id || 't' + (i + 1), type: TASK_ROUTE[t.type] ? t.type : 'frontend', status: 'pending' }));
@@ -363,6 +427,7 @@ async function renderProject(page, idParam) {
       const tpl = starter(proj.target, proj.name);
       const seed = Object.fromEntries(Object.entries(tpl.files).filter(([p]) => !rows.some((r) => r.path === p)));
       await writeFiles(id, seed, rows);
+      if (proj.design) await writeFiles(id, { 'DESIGN.md': designMarkdown(proj.name, proj.design) });
       await drawTree();
 
       for (const t of plan.tasks) {
@@ -370,7 +435,7 @@ async function renderProject(page, idParam) {
         t.status = 'running'; await save();
         const { files } = await loadFiles(id);
         const route = TASK_ROUTE[t.type] || 'frontend';
-        const user = `App: ${proj.name}\nTarget: ${TARGETS[proj.target].label} (web code in "${tpl.webDir}")\nPlan summary: ${plan.summary}\nStack: ${plan.stack || TARGETS[proj.target].stack}\n\nOriginal request:\n${proj.prompt}\n\nYOUR TASK (${t.type}): ${t.title}\nFiles to write: ${(t.files || []).join(', ') || '(decide)'}\nInstructions: ${t.instructions}\n\nOther tasks in the plan (done by others):\n${plan.tasks.filter((x) => x !== t).map((x) => `- ${x.title}: ${(x.files || []).join(', ')}`).join('\n')}\n\n${filesContext(files, t.files || [])}`;
+        const user = `App: ${proj.name}\nTarget: ${TARGETS[proj.target].label} (web code in "${tpl.webDir}")\nPlan summary: ${plan.summary}\nStack: ${plan.stack || TARGETS[proj.target].stack}\n\nOriginal request:\n${proj.prompt}\n\nYOUR TASK (${t.type}): ${t.title}\nFiles to write: ${(t.files || []).join(', ') || '(decide)'}\nInstructions: ${t.instructions}${designPrompt(proj.design)}\n\nOther tasks in the plan (done by others):\n${plan.tasks.filter((x) => x !== t).map((x) => `- ${x.title}: ${(x.files || []).join(', ')}`).join('\n')}\n\n${filesContext(files, t.files || [])}`;
         try {
           const avoid = [];
           let r = null, out = {}, lastErr = null;
@@ -404,7 +469,7 @@ async function renderProject(page, idParam) {
       if (proj.review !== false) {
         await persistLog('Review & debug pass…', 'info');
         const { files } = await loadFiles(id);
-        const r = await callModel('review', reviewSystem + lp, `App: ${proj.name} (${TARGETS[proj.target].label}).\nRequest: ${proj.prompt}\n\n${filesContext(files, [], 90000)}`, [], 'review');
+        const r = await callModel('review', reviewSystem + lp, `App: ${proj.name} (${TARGETS[proj.target].label}).\nRequest: ${proj.prompt}${designPrompt(proj.design)}\n\n${filesContext(files, [], 90000)}`, [], 'review');
         const fixes = /^\s*LGTM\s*$/i.test(r.text) ? {} : parseFileBlocks(r.text);
         if (Object.keys(fixes).length) { await writeFiles(id, fixes); await persistLog(`Review fixed: ${Object.keys(fixes).join(', ')}`, 'ok'); }
         else await persistLog('Review: no changes needed', 'ok');
@@ -437,7 +502,7 @@ async function renderProject(page, idParam) {
       const runId = 'chg-' + Date.now().toString(36);
       let errRec = null;
       if (isBug) errRec = await mem.recordError({ run_id: runId, project_id: id, phase: 'user', message: ask.slice(0, 600) });
-      const r = await callModel(route, (isBug ? fixSystem : workerSystem(route)) + mem.lessonsPrompt(lessons), `App: ${proj.name} (${TARGETS[proj.target]?.label}).\n${isBug ? `Problem reported by the user:\n1. ${ask}` : `Change request: ${ask}`}\n\n${filesContext(files, [], 90000)}`, [], 'change');
+      const r = await callModel(route, (isBug ? fixSystem : workerSystem(route)) + mem.lessonsPrompt(lessons), `App: ${proj.name} (${TARGETS[proj.target]?.label}).\n${isBug ? `Problem reported by the user:\n1. ${ask}` : `Change request: ${ask}`}${designPrompt(proj.design)}\n\n${filesContext(files, [], 90000)}`, [], 'change');
       const out = parseFileBlocks(r.text);
       if (!Object.keys(out).length) throw new Error('No files returned: ' + r.text.slice(0, 200));
       await writeFiles(id, out);
@@ -473,7 +538,7 @@ async function renderProject(page, idParam) {
     if (!st.empty && !st.indexIsStarter) return;
     await persistLog(st.empty ? 'No app code was written yet, so one model is writing the whole app…' : 'index.html is still the blank starter, writing the real screens…', 'err');
     const dir = tpl.webDir === '.' ? '' : tpl.webDir + '/';
-    const user = `App: ${proj.name}\nTarget: ${TARGETS[proj.target].label}. ALL web code goes in "${dir || 'the repo root'}" (${dir}index.html is the entry page).\nPlan summary: ${plan.summary}\n\nOriginal request:\n${proj.prompt}\n\nWrite the COMPLETE, working app now: ${dir}index.html with the real UI (not a placeholder), ${dir}styles.css and ${dir}app.js (plus any other files it needs, all inside "${dir || './'}"). Every screen and feature from the request must exist and work. Use only relative paths and no build step.\n\n${filesContext(st.files, [dir + 'index.html', dir + 'app.js', dir + 'styles.css'])}`;
+    const user = `App: ${proj.name}\nTarget: ${TARGETS[proj.target].label}. ALL web code goes in "${dir || 'the repo root'}" (${dir}index.html is the entry page).\nPlan summary: ${plan.summary}\n\nOriginal request:\n${proj.prompt}\n\nWrite the COMPLETE, working app now: ${dir}index.html with the real UI (not a placeholder), ${dir}styles.css and ${dir}app.js (plus any other files it needs, all inside "${dir || './'}"). Every screen and feature from the request must exist and work. Use only relative paths and no build step.${designPrompt(proj.design)}\n\n${filesContext(st.files, [dir + 'index.html', dir + 'app.js', dir + 'styles.css'])}`;
     const avoid = [];
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
